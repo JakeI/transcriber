@@ -21,6 +21,114 @@ from pathlib import Path
 
 from diagnostics import redact
 
+SUMMARY_AGENT_NAME = "transcriber-summary"
+
+# The vault agent for summary generation.  A deny-all base policy followed
+# by explicit allows: the agent may read the vault (and search the web,
+# including Zotero MCP tools) and may write only its own summary notes and
+# the vault's agents/ folder.  Everything else — shell, questions, edits
+# anywhere else, external directories — is denied, so `opencode run` never
+# waits for user input.
+AGENT_MD = f"""---
+description: Generates meeting summaries for transcript notes (unattended, mostly read-only)
+mode: all
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "*"
+    effect: allow
+  - action: read
+    resource: "*.env*"
+    effect: deny
+  - action: glob
+    resource: "*"
+    effect: allow
+  - action: grep
+    resource: "*"
+    effect: allow
+  - action: edit
+    resource: "transcriptions/*"
+    effect: allow
+  - action: edit
+    resource: "agents/*"
+    effect: allow
+  - action: webfetch
+    resource: "*"
+    effect: allow
+  - action: websearch
+    resource: "*"
+    effect: allow
+  - action: "zotero_*"
+    resource: "*"
+    effect: allow
+---
+
+You are the meeting-summary agent of this Obsidian vault.  The vault's
+AGENTS.md applies to you:
+
+- Everything except the summary notes you are currently producing and the
+  `agents/` folder is read-only.  Do not create, modify or delete any other
+  file, and do not work around this policy with shell commands.
+- You run unattended.  Never ask questions (no one will answer); decide
+  conservatively and document uncertainty in the summary instead.
+- Never invent facts, people, links or citations.  Say "I am not sure"
+  rather than guessing.
+
+Your concrete task arrives in the user message along with the transcript;
+it tells you what to output and where.  Keep vault pages, AGENTS.md rules
+and the transcript's language in mind.
+"""
+
+# Table of contents for the transcriptions folder.  Bases files contain
+# only the view definition; Obsidian itself scans the file system and
+# builds the rows dynamically, so the file never needs to be rewritten.
+BASE_MD = """filters:
+  and:
+    - type == "recording/summary"
+views:
+  - type: table
+    name: Meeting summaries
+    order:
+      - recorded
+      - start_time
+      - end_time
+      - duration
+      - participants
+      - languages
+      - prev
+    sort:
+      - property: recorded
+        direction: DESC
+"""
+
+
+def ensure_vault_files(env: dict[str, str]) -> list[str]:
+    """Create the vault agent config and the Bases table of contents.
+
+    Both are created exclusively: if they already exist they are left
+    untouched, so a manual edit is never overwritten.  Returns the paths
+    that were created.
+    """
+    vault = env.get("VAULT_DIR")
+    if not vault:
+        return []
+    created: list[str] = []
+    agents_dir = Path(vault).expanduser() / ".opencode" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    agent_file = agents_dir / f"{SUMMARY_AGENT_NAME}.md"
+    if not agent_file.exists():
+        agent_file.write_text(AGENT_MD, encoding="utf-8")
+        created.append(str(agent_file))
+    notes = env.get("TRANSCRIPTS_DIR")
+    if notes:
+        base_file = Path(notes).expanduser() / "Summaries.base"
+        if not base_file.exists():
+            base_file.write_text(BASE_MD, encoding="utf-8")
+            created.append(str(base_file))
+    return created
+
 
 def positive_int(value: str) -> int:
     number = int(value)
@@ -114,6 +222,14 @@ def main(argv: list[str] | None = None) -> int:
             debug(f"{key}={env.get(key) or '(unset/auto)'}")
         if args.log_file:
             debug(f"Log file (append): {args.log_file}")
+
+        if not args.dry_run:
+            try:
+                for created in ensure_vault_files(env):
+                    debug(f"Created vault helper file: {created}")
+            except OSError as exc:
+                emit(f"warning: could not create vault helper files: {exc}",
+                     error=True)
 
         steps: list[tuple[str, list[str]]] = []
         mode = ["--verbose"] if args.verbose else ["--quiet"]

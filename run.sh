@@ -25,7 +25,7 @@ export TRANSCRIBER_MODEL="${TRANSCRIBER_MODEL:-small}"
 export TRANSCRIBER_TZ="${TRANSCRIBER_TZ:-Europe/Berlin}"
 export TRANSCRIBER_LANGUAGE="${TRANSCRIBER_LANGUAGE:-}"
 # Use an explicit KIT-hosted model rather than the general OpenCode preset.
-export SUMMARY_MODEL="${SUMMARY_MODEL:-kit/kit.mistral-small-4-119b-a8b}"
+export SUMMARY_MODEL="${SUMMARY_MODEL:-kit/alias.medium-local}"
 export SUMMARY_TIMEOUT="${SUMMARY_TIMEOUT:-900}"
 export OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
 export OPENCODE_WORKDIR="${OPENCODE_WORKDIR:-/tmp/opencode}"

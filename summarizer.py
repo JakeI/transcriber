@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Generate Obsidian summaries for transcript notes using OpenCode AI models.
+"""Generate Obsidian summaries for transcript notes using OpenCode AI agents.
 
 Scans the transcripts folder for "Transcript from ..." notes that do not
-yet have a matching "Summary from ..." note and generates the summary by
-sending the transcript to an AI model through the `opencode` CLI.  There is
-no state: each run inspects the file system only.
+yet have a summary (a summary note whose frontmatter `source` names the
+transcript) and generates the summary by running an opencode agent with
+the vault as its working directory.  The agent can read vault pages for
+context, consult Zotero (if the MCP server is configured) and search the
+web; it returns the summary markdown on stdout and this script writes the
+note file.  There is no state: each run inspects the file system only.
+
+A recording may contain several distinct meetings (the recorder forgot to
+stop between them).  The agent detects this and reports one summary per
+meeting, separated by a <<<NEW-MEETING>>> marker; each part carries its
+own inferred START/END metadata lines and becomes its own note.
 
 Safety rule: existing files are never modified or deleted.  A summary is
 only ever written when the target file does not exist yet; anything already
@@ -12,8 +20,11 @@ in the vault is treated as read-only.
 
 Configuration comes from environment variables (set in run.sh):
 - TRANSCRIPTS_DIR  folder with the transcript notes
-- VAULT_DIR        Obsidian vault, whose page names are given as link context
+- VAULT_DIR        Obsidian vault; the agent runs with it as working directory
 - SUMMARY_MODEL    opencode model in provider/model form
+- SUMMARY_AGENT    opencode agent id to use (default transcriber-summary;
+                   set SUMMARY_AGENT=0 to fall back to a plain one-shot call)
+- SUMMARY_ZOTERO   set to 0 to not advertise the Zotero MCP tools in the prompt
 """
 
 from __future__ import annotations
@@ -37,6 +48,8 @@ TRANSCRIPT_PREFIX = "Transcript from "
 SUMMARY_PREFIX = "Summary from "
 VAULT_EXCLUDE_DIRS = {".obsidian", ".trash", ".git", ".smart-env"}
 MAX_VAULT_PAGES = 6000
+MEETING_SEPARATOR = "<<<NEW-MEETING>>>"
+DEFAULT_AGENT = "transcriber-summary"
 LOG = logging.getLogger("recordings.summarizer")
 VERBOSE = False
 
@@ -129,42 +142,138 @@ def recorded_date(transcript_path: Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def build_prompt(vault_pages: list[str], transcript_body: str) -> str:
-    pages = "\n".join(f"- {p}" for p in vault_pages)
-    return f"""You are turning a meeting transcript into an Obsidian markdown note.
-Rules:
-- Do not use any tools. Do not read, write or modify any files. Output text only.
-- Write the summary in the same language as the transcript.
-- Start your output directly with the "# ..." heading line. No preamble, no closing remarks, and do not wrap the note in a code fence.
+def build_prompt(vault_pages: list[str], transcript_body: str,
+                 transcript_meta: dict[str, str] | None = None,
+                 zotero: bool = True) -> str:
+    """Build the agent prompt.
 
-The following structure is a suggestion, not a rigid template. Adapt it to
-what the transcript actually contains and keep the note as short as the
+    The agent runs inside the vault with read access to its pages, web
+    search and (if configured) the Zotero MCP tools.  It answers with the
+    summary markdown on stdout; the caller writes the note file, so the
+    agent must not create or modify any files itself.
+    """
+    meta = transcript_meta or {}
+    pages = "\n".join(f"- {p}" for p in vault_pages)
+    recording_info = "\n".join(
+        f"- {key}: {meta[key]}" for key in
+        ("recorded", "start_time", "end_time", "duration", "participants",
+         "language", "speech_model")
+        if meta.get(key))
+    zotero_section = """
+## Zotero
+A Zotero MCP server may be available (tools named `zotero_*`).  If the
+transcript references literature, authors or papers and the vault does not
+resolve them, look them up in Zotero to get titles, authors and years right.
+If Zotero is not reachable, continue without it and note the uncertainty.
+""" if zotero else ""
+    return f"""Turn the meeting transcript at the end into one (or, only when the
+recording clearly contains several distinct meetings, several) Obsidian
+markdown summaries.
+
+You are an unattended agent running inside the vault.  The vault's
+AGENTS.md applies to you: treat every existing file as read-only, never
+invent anything, and never ask questions — no user will answer.  If you
+are not sure about something, say so explicitly in the summary instead of
+guessing.  A short, correct answer beats a long, impressive one with an
+error.
+
+## What you may use
+- Read any page in this vault for context: check how names of people,
+  institutions and projects are actually spelled in existing notes before
+  you mention them, and link related notes where relevant.
+- Web search (`websearch`) and web fetch (`webfetch`): use them sparingly
+  and only when you genuinely expect them to clarify or verify something
+  (an acronym, a publication, a public project).  Never put transcript
+  text or private content into search queries — search for public facts
+  only.  Link public, relevant websites as plain markdown links.
+{zotero_section}
+## Output format
+Output ONLY the summary markdown on stdout.  Do not create, write or
+modify any files; the caller writes the note.  Start directly with the
+"# ..." heading line, no preamble, no closing remarks, no wrapping code
+fence.
+
+A single meeting (the normal case) is one summary with no separators and
+no START/END lines.  ONLY if the transcript clearly contains more than one
+distinct meeting — a change of location, entirely different participants
+or topics — split it: end each meeting's summary with a line containing
+exactly {MEETING_SEPARATOR} and begin the next one.  Every separated part
+MUST begin with two metadata lines giving your best inference of that
+meeting's real start and end (the recording ended at the time given below,
+so earlier meetings started earlier):
+START: YYYY-MM-DD HH:MM
+END: YYYY-MM-DD HH:MM
+Never split on a mere pause or a change of speaker; only split when it is
+clearly two meetings.  When in doubt, produce one summary.  Split or not:
+each summary must look exactly like the summary of a standalone meeting
+with its own times — never write "Part 2" or similar.
+
+## Content
+The following structure is a suggestion, not a rigid template.  Adapt it
+to what the transcript actually contains and keep the note as short as the
 content allows:
 - `# <A descriptive title for the meeting>`
-- `## Participants` - a markdown table with a "Participant" and a "Role / Notes" column. If a participant likely has a page in the vault, link them as [[First Last, Institution]] (matching the vault page list below, e.g. [[Jochen Illerhaus, IRS]]). If it can be distinguished, separate the people who actually took part from people who were only mentioned or discussed (e.g. two rows or a short note); do not present mentioned people as attendees. If no participants can be identified, omit the section.
-- `## Summary` - a short overview, at most 3-5 sentences.
-- `## Details` - the most important points as concise bullet points, grouped by topic. When a task, action item or responsibility comes up, only name a person if the transcript actually says who it is; it is fine to list a task without an assignee rather than inventing one.
+- `## Participants` — a markdown table with "Participant" and "Role / Notes"
+  columns.  Identify speakers only from what the transcript supports.  Link
+  a participant as [[First Last, Institution]] ONLY when you are confident
+  the person and page name are right (check the vault page list below and,
+  if needed, vault pages); otherwise write the name as plain text or leave
+  it out — never guess a link.  If it can be distinguished, separate the
+  people who actually took part from people who were only mentioned or
+  discussed; do not present mentioned people as attendees.  If no
+  participants can be identified, omit the section.
+- `## Summary` — a short overview, at most 3-5 sentences.
+- `## Details` — the most important points as concise bullet points, grouped
+  by topic.  Name a person as responsible for a task only if the transcript
+  says so; a task without an assignee is better than an invented one.
 
-Omit any section that does not make sense for the content instead of padding
-it with filler or speculation. Never invent facts: if the transcript does not
-say who attended a meeting, who is responsible for a task, or who a name
-belongs to, leave it out or state the uncertainty briefly. A short note with
-title and a few sentences is perfectly acceptable for trivial content.
+Omit any section that does not make sense for the content instead of
+padding it with filler or speculation.  Trivial recordings may need only a
+title and a few sentences.
 
-Style: be short, direct and to the point. No filler phrases, no hedging, no
-repetition, no concluding pleasantries. Prefer tight bullet points and structured
-headings over prose.
+## Accuracy
+- Preserve meaning, uncertainty, criticism, humor and nuances.  Never
+  invent facts, attendees, task owners, names, affiliations, citations or
+  results you did not verify.
+- Speech recognition may have mangled names and technical terms; correct a
+  name only when the intended spelling is clear from the vault or context,
+  otherwise keep it as heard and note the uncertainty if it matters.
 
-Whatever sections you keep: every date you mention must use the Obsidian link
-syntax [[YYYY-MM-DD]], and every person must be referenced as a wiki link
-[[...]] (matching vault page names where possible), never as plain text.
-Only include a mermaid diagram (```mermaid code block) if it genuinely adds value, e.g. a timeline for a meeting with many dates or deadlines.
+## Obsidian rendering
+The note is rendered by Obsidian, so you may use:
+- mermaid diagrams (```mermaid blocks), e.g. a timeline when a meeting has
+  many dates or deadlines;
+- inline SVG, e.g. `<svg>...</svg>`, when a simple graphic genuinely helps;
+- MathJax math (`$...$` / `$$...$$`) for formulas.
+Use these only when they add real value — never for decoration.
 
-End your output with exactly one last line in this format:
+## Final section (mandatory)
+End every summary with a horizontal rule `---` followed by a section
+titled `## AI-Kommentar` (for German summaries) or `## AI Comment` (for
+English summaries) — clearly labelled so it cannot be confused with the
+summary itself.  In it, in the summary's language: link the meeting to
+related meetings and notes in the vault, comment on the results, highlight
+open questions and potential issues, and suggest next steps or warn about
+pitfalls ahead.  State uncertainty explicitly there as well.
+
+## Style
+Short, direct, to the point.  No filler phrases, no hedging beyond honest
+uncertainty, no repetition, no concluding pleasantries, no exaggerated
+politeness, no generic AI-sounding prose.  Prefer tight bullet points and
+structured headings over prose.  Dates: YYYY-MM-DD.  Times: 24-hour HH:MM.
+Whatever sections you keep: every date you mention must use the Obsidian
+link syntax [[YYYY-MM-DD]], and people must be referenced as wiki links
+[[...]] (matching vault page names where possible), never as plain text —
+but only when the link is likely correct.
+
+End your entire output with exactly one last line in this format:
 LANGUAGE: <comma-separated ISO 639-1 codes of every language spoken in the meeting, e.g. "de" or "de, en">
 
 Vault pages available for [[...]] links (names only):
 {pages}
+
+Recording metadata:
+{recording_info or "- (unknown)"}
 
 Transcript to summarize:
 <<<TRANSCRIPT
@@ -226,7 +335,8 @@ def tool_error_output(stdout: str, stderr: str) -> str:
     return "\n".join(parts) or "No output from OpenCode"
 
 
-def call_opencode(prompt: str, model: str) -> str:
+def call_opencode(prompt: str, model: str, *, agent: str | None = None,
+                  cwd: Path | None = None) -> str:
     binary = os.environ.get("OPENCODE_BIN") or "opencode"
     executable = shutil.which(binary)
     if executable is None:
@@ -239,21 +349,25 @@ def call_opencode(prompt: str, model: str) -> str:
     except ValueError:
         raise RuntimeError("SUMMARY_TIMEOUT must be a positive number of seconds "
                            "(set in run.sh, or use --timeout)") from None
-    workdir = env_path("OPENCODE_WORKDIR").expanduser().resolve()
-    for key in ("VAULT_DIR", "TRANSCRIPTS_DIR"):
-        if os.environ.get(key) and workdir.is_relative_to(Path(os.environ[key]).resolve()):
-            raise RuntimeError("OPENCODE_WORKDIR must be outside the vault")
-    workdir.mkdir(parents=True, exist_ok=True)
+    if cwd is None:
+        workdir = env_path("OPENCODE_WORKDIR").expanduser().resolve()
+        for key in ("VAULT_DIR", "TRANSCRIPTS_DIR"):
+            if os.environ.get(key) and workdir.is_relative_to(Path(os.environ[key]).resolve()):
+                raise RuntimeError("OPENCODE_WORKDIR must be outside the vault")
+        workdir.mkdir(parents=True, exist_ok=True)
+        cwd = workdir
     command = [executable, "run", "--model", model]
+    if agent:
+        command += ["--agent", agent]
     LOG.debug("OpenCode command: %s (prompt supplied on stdin)", shlex.join(command))
     LOG.debug("OpenCode cwd=%s; timeout=%ss; prompt=%s UTF-8 bytes",
-              workdir, timeout, len(prompt.encode("utf-8")))
+              cwd, timeout, len(prompt.encode("utf-8")))
 
     # Long transcripts + the vault listing can exceed Linux's per-argument
     # limit. OpenCode accepts stdin, so never put the prompt in argv or logs.
     started = time.monotonic()
     process = subprocess.Popen(
-        command, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        command, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     )
     first = True
@@ -299,9 +413,9 @@ def call_opencode(prompt: str, model: str) -> str:
         detail = tool_error_output(stdout, stderr)
         raise RuntimeError(f"OpenCode exited with {process.returncode}:\n{detail}")
     output = clean_output(stdout)
-    if not re.match(r"^#\s+\S", output):
+    if not output.strip():
         detail = tool_error_output(output, stderr)
-        raise RuntimeError("OpenCode returned no markdown summary (expected a # title). "
+        raise RuntimeError("OpenCode returned no summary. "
                            f"No note was written.\n{detail}")
     return output
 
@@ -311,9 +425,88 @@ def call_opencode(prompt: str, model: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def format_compact_duration(seconds: float) -> str:
+    """Duration as HHMMSS without separators, for file names."""
+    total = max(0, int(round(seconds)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}{m:02d}{s:02d}"
+
+
+def parse_timestamp(value: str) -> dt.datetime | None:
+    """Parse an agent-provided 'YYYY-MM-DD HH:MM' line value."""
+    try:
+        return dt.datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
+def parse_meetings(output: str) -> list[dict]:
+    """Split the agent output into meeting parts.
+
+    A single meeting is one part without metadata.  Multi-meeting outputs
+    use the <<<NEW-MEETING>>> separator and each part may start with
+    'START: ...' / 'END: ...' metadata lines, which are removed from the
+    markdown body.
+    """
+    raw_parts = [p for p in re.split(rf"^\s*{re.escape(MEETING_SEPARATOR)}\s*$",
+                                     output, flags=re.MULTILINE) if p.strip()]
+    meetings: list[dict] = []
+    for raw in raw_parts:
+        meeting: dict = {"start": None, "end": None, "body": ""}
+        lines = raw.strip().splitlines()
+        while lines:
+            m = re.match(r"(?i)^\s*START:\s*(.+)$", lines[0])
+            if m:
+                meeting["start"] = parse_timestamp(m.group(1))
+                lines.pop(0)
+                continue
+            m = re.match(r"(?i)^\s*END:\s*(.+)$", lines[0])
+            if m:
+                meeting["end"] = parse_timestamp(m.group(1))
+                lines.pop(0)
+                continue
+            break
+        meeting["body"] = "\n".join(lines).strip()
+        meetings.append(meeting)
+    return meetings
+
+
+def validate_meetings(meetings: list[dict]) -> str | None:
+    """Return an error message if the parsed meetings cannot be written."""
+    if not meetings:
+        return "empty response"
+    for i, meeting in enumerate(meetings, 1):
+        if not re.match(r"^#\s+\S", meeting["body"]):
+            return f"meeting part {i} has no '# title' line"
+        if len(meetings) > 1 and (meeting["start"] is None
+                                  or meeting["end"] is None):
+            return (f"meeting part {i} lacks START/END metadata lines; "
+                    "split summaries must state their times")
+    return None
+
+
+def meeting_stem(meeting: dict, transcript: Path) -> str:
+    """File name stem for one meeting part.
+
+    Without an agent-provided start time (the normal single-meeting case)
+    the summary mirrors the transcript name; otherwise the inferred meeting
+    start and duration name the note.
+    """
+    start = meeting.get("start")
+    if start is None:
+        return SUMMARY_PREFIX + transcript.stem[len(TRANSCRIPT_PREFIX):]
+    end = meeting.get("end")
+    duration = (end - start).total_seconds() if end and end > start else 0.0
+    return (f"{SUMMARY_PREFIX}{start.strftime('%Y-%m-%d')} "
+            f"{start.strftime('%H%M')} + {format_compact_duration(duration)}")
+
+
 def build_summary_note(summary_body: str, transcript: Path,
                        day: str | None, languages: list[str],
-                       model: str) -> str:
+                       model: str, start_time: str | None = None,
+                       end_time: str | None = None,
+                       transcriber_version: str | None = None) -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     up = f'"[[{day}]]"' if day else ""
     prev = f'"[[{transcript.stem}]]"'
@@ -325,10 +518,13 @@ def build_summary_note(summary_body: str, transcript: Path,
         f"recorded: {day}" if day else "recorded: unknown",
         f"up: {up}" if up else None,
         f"prev: {prev}",
+        f"start_time: {start_time}" if start_time else None,
+        f"end_time: {end_time}" if end_time else None,
         lang_line,
         "tags: transcripts/summary",
         f"generated: {now}",
         f"model: {model}",
+        f"transcriber_version: {transcriber_version}" if transcriber_version else None,
         "---",
         "",
     ]
@@ -365,32 +561,57 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def summary_sources(transcripts_dir: Path) -> dict[str, str]:
+    """Map of summary note file name -> transcript it belongs to."""
+    sources: dict[str, str] = {}
+    if transcripts_dir.is_dir():
+        for note in transcripts_dir.glob(f"{SUMMARY_PREFIX}*.md"):
+            meta, _ = split_frontmatter(note.read_text(encoding="utf-8"))
+            sources[note.name] = meta.get("source", "")
+            LOG.debug("Existing summary: %s; source=%s", note.name, sources[note.name])
+    return sources
+
+
 def summarize_all(transcripts_dir: Path, vault: Path, model: str,
                   limit: int | None = None, dry_run: bool = False) -> int:
     if not transcripts_dir.is_dir():
         err(f"Transcripts folder not found: {transcripts_dir}")
         return 1
 
-    LOG.debug("Scanning %s; vault=%s; model=%s; limit=%s; dry_run=%s",
-              transcripts_dir, vault, model, limit, dry_run)
+    agent = None if os.environ.get("SUMMARY_AGENT", DEFAULT_AGENT) == "0" \
+        else os.environ.get("SUMMARY_AGENT", DEFAULT_AGENT)
+    agent_file = vault / ".opencode" / "agents" / f"{agent}.md" if agent else None
+    if agent and not agent_file.is_file():
+        LOG.warning("Agent config %s not found; falling back to a plain one-shot "
+                    "call WITHOUT vault permissions (create it with run.sh)",
+                    agent_file)
+        agent = None
+    cwd = vault if agent else None
+    zotero = os.environ.get("SUMMARY_ZOTERO", "1") != "0"
+
+    LOG.debug("Scanning %s; vault=%s; model=%s; agent=%s; limit=%s; dry_run=%s",
+              transcripts_dir, vault, model, agent, limit, dry_run)
     transcripts = sorted(p for p in transcripts_dir.glob("*.md")
                          if p.name.startswith(TRANSCRIPT_PREFIX))
-    pending: list[tuple[Path, Path]] = []
+    sources = summary_sources(transcripts_dir)
+    pending: list[Path] = []
     for t in transcripts:
-        summary = transcripts_dir / (SUMMARY_PREFIX + t.name[len(TRANSCRIPT_PREFIX):])
-        # Existing summaries are treated as read-only and never regenerated.
-        if summary.exists():
-            LOG.debug("Skip %s: summary already exists: %s", t.name, summary.name)
+        mirror = transcripts_dir / (SUMMARY_PREFIX + t.name[len(TRANSCRIPT_PREFIX):])
+        # A transcript is processed when a summary names it as `source` or
+        # when the mirrored summary file exists (covers manually created
+        # notes without frontmatter source).
+        if t.name in sources.values() or mirror.exists():
+            LOG.debug("Skip %s: summary already exists", t.name)
             continue
-        LOG.debug("Pending %s: missing %s", t.name, summary.name)
-        pending.append((t, summary))
+        LOG.debug("Pending %s: no summary names it as source", t.name)
+        pending.append(t)
 
     log(f"{len(pending)} of {len(transcripts)} transcript(s) need a summary")
     if limit is not None:
         pending = pending[:limit]
     if dry_run:
-        for t, s in pending:
-            log(f"  would summarize: {t.name} -> {s.name}")
+        for t in pending:
+            log(f"  would summarize: {t.name}")
         result(f"summaries: {len(pending)} (dry run)")
         return 0
     if not pending:
@@ -412,43 +633,70 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
             except (OSError, subprocess.SubprocessError) as exc:
                 LOG.debug("Cannot read OpenCode version: %s", exc)
 
+    from transcriber import free_variant, sanitize_filename, version as transcriber_version
+
+    version_str = transcriber_version()
+    taken = set(p.name for p in transcripts_dir.glob("*.md"))
     done = 0
     failed = 0
-    for t, summary in pending:
+    for t in pending:
         started = time.monotonic()
         log(f"summarizing: {t.name}")
         try:
             meta, body = split_frontmatter(t.read_text(encoding="utf-8"))
-            LOG.debug("Transcript body=%s chars; context=%s page names; destination=%s",
-                      len(body), len(vault_pages), summary)
-            day = None
+            LOG.debug("Transcript body=%s chars; context=%s page names",
+                      len(body), len(vault_pages))
+            output = call_opencode(
+                build_prompt(vault_pages, body, meta, zotero=zotero),
+                model, agent=agent, cwd=cwd)
+            meetings = parse_meetings(clean_output(output))
+            problem = validate_meetings(meetings)
+            if problem:
+                raise RuntimeError(
+                    f"OpenCode returned an unusable summary ({problem}). "
+                    f"No note was written.\nPreview: {output[:800]}")
+            day_default = None
             m = re.match(r"(\d{4}-\d{2}-\d{2})", meta.get("recorded", ""))
             if m:
-                day = m.group(1)
-            output = call_opencode(build_prompt(vault_pages, body), model)
-            languages, output = extract_languages(output)
-            output = linkify_vault_pages(output, vault_pages)
-            if not languages:
-                LOG.debug("No LANGUAGE line; using transcript language as fallback")
-                detected = meta.get("language", "")
-                if detected and detected != "auto":
-                    languages = [detected]
-            note = build_summary_note(output, t, day, languages, model)
-            # Exclusive creation prevents a concurrent run or a manual note
-            # appearing during generation from being overwritten.
-            try:
-                with summary.open("x", encoding="utf-8") as handle:
-                    handle.write(note)
-            except FileExistsError:
-                log(f"  skipped: {summary.name} appeared in the meantime")
-                continue
+                day_default = m.group(1)
+            for meeting in meetings:
+                languages, body_part = extract_languages(meeting["body"])
+                body_part = linkify_vault_pages(body_part, vault_pages)
+                if not languages:
+                    LOG.debug("No LANGUAGE line; using transcript language as fallback")
+                    detected = meta.get("language", "")
+                    if detected and detected != "auto":
+                        languages = [detected]
+                if meeting["start"] is not None:
+                    day = meeting["start"].strftime("%Y-%m-%d")
+                    start_time = meeting["start"].strftime("%H:%M")
+                else:
+                    day, start_time = day_default, meta.get("start_time") or None
+                end_time = (meeting["end"].strftime("%H:%M")
+                            if meeting["end"] else meta.get("end_time") or None)
+                note = build_summary_note(
+                    body_part, t, day, languages, model,
+                    start_time=start_time, end_time=end_time,
+                    transcriber_version=version_str)
+                stem = meeting_stem(meeting, t)
+                dest_path = free_variant(transcripts_dir,
+                                         sanitize_filename(stem), taken)
+                LOG.debug("Summary destination: %s", dest_path)
+                # Exclusive creation prevents a concurrent run or a manual
+                # note appearing during generation from being overwritten.
+                try:
+                    with dest_path.open("x", encoding="utf-8") as handle:
+                        handle.write(note)
+                except FileExistsError:
+                    log(f"  skipped: {dest_path.name} appeared in the meantime")
+                    continue
+                done += 1
+                log(f"  wrote: {dest_path.name} ({time.monotonic() - started:.1f}s)")
         except Exception as exc:
             failed += 1
             LOG.error("Error summarizing %s after %.1fs: %s", t.name,
                       time.monotonic() - started, redact(str(exc)), exc_info=VERBOSE)
             continue
-        done += 1
-        log(f"  wrote: {summary.name} ({time.monotonic() - started:.1f}s)")
     log(f"done: {done} summary note(s) written")
     result(f"summaries: {done}")
     if failed:

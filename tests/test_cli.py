@@ -171,7 +171,7 @@ class CLITest(unittest.TestCase):
                 self.env["FAKE_MODE"] = mode
                 result = self.run_cli("--step", "summarize")
                 self.assertEqual(result.returncode, 1)
-                self.assertIn("no markdown summary", result.stdout)
+                self.assertIn("No note was written", result.stdout)
                 if mode == "stdout_error":
                     self.assertIn("model unavailable", result.stdout)
                 self.assertFalse(self.summary_path(transcript).exists())
@@ -245,13 +245,13 @@ class CLITest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "transcripts: 0\nsummaries: 1\n")
 
-    def test_launcher_uses_explicit_kit_mistral_default(self) -> None:
+    def test_launcher_uses_explicit_kit_medium_default(self) -> None:
         self.transcript()
         self.env.pop("SUMMARY_MODEL")
         result = self.run_cli("--step", "summarize", "--verbose", launcher=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("SUMMARY_MODEL=kit/kit.mistral-small-4-119b-a8b", result.stderr)
-        self.assertIn("--model kit/kit.mistral-small-4-119b-a8b", result.stdout)
+        self.assertIn("SUMMARY_MODEL=kit/alias.medium-local", result.stderr)
+        self.assertIn("--model kit/alias.medium-local", result.stdout)
 
     def test_summary_model_cli_override_wins_over_environment(self) -> None:
         self.transcript()
@@ -265,7 +265,7 @@ class CLITest(unittest.TestCase):
         transcript = self.transcript()
         target = self.summary_path(transcript)
 
-        def concurrent_note(*args):
+        def concurrent_note(*args, **kwargs):
             target.write_text("Created manually during generation")
             return "# Generated summary\nLANGUAGE: en"
 

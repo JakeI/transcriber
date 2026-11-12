@@ -1,0 +1,169 @@
+"""Tests for the agentic summarizer: agent config, meeting splits, sources."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PROJECT = Path(__file__).resolve().parents[1]
+
+# Fake opencode: records its arguments, prints a configurable response and
+# rejects prompts not sent on stdin.
+FAKE_OPENCODE = r'''
+import os, sys
+from pathlib import Path
+if "--version" in sys.argv:
+    print("opencode-test 1.0")
+    sys.exit(0)
+prompt = sys.stdin.read()
+Path(os.environ["FAKE_ARGS"]).write_text(" ".join(sys.argv[1:]) + f"\nstdin={len(prompt)}")
+if "FAIL_THIS_REQUEST" in prompt:
+    sys.exit(7)
+output_file = os.environ.get("FAKE_OUTPUT")
+if output_file and Path(output_file).exists():
+    sys.stdout.write(Path(output_file).read_text(encoding="utf-8"))
+else:
+    print("# Fixture summary")
+    print()
+    print("A short note.")
+    print()
+    print("LANGUAGE: de")
+'''
+
+
+class AgenticTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="agentic-test-", dir="/tmp/opencode")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.vault = self.root / "vault"
+        self.notes = self.vault / "transcriptions"
+        self.notes.mkdir(parents=True)
+        self.fake = self.root / "opencode"
+        self.fake.write_text(f"#!{sys.executable}\n" + FAKE_OPENCODE, encoding="utf-8")
+        self.fake.chmod(0o700)
+        self.args_file = self.root / "opencode-args"
+        self.output_file = self.root / "opencode-output"
+        self.env = {
+            "PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"],
+            "TRANSCRIPTS_DIR": str(self.notes), "VAULT_DIR": str(self.vault),
+            "SUMMARY_MODEL": "kit/fake", "SUMMARY_TIMEOUT": "20",
+            "OPENCODE_BIN": str(self.fake), "OPENCODE_WORKDIR": str(self.root / "w"),
+            "FAKE_ARGS": str(self.args_file), "FAKE_OUTPUT": str(self.output_file),
+        }
+
+    def transcript(self, start: str = "17:50", end: str = "17:51") -> Path:
+        path = self.notes / "Transcript from 2026-10-26 1750 + 000021.md"
+        path.write_text(
+            "---\n"
+            'source: "rec.mp3"\n'
+            "recorded: 2026-10-26 17:50\n"
+            "duration: \"00:00:21\"\n"
+            f"start_time: {start}\n"
+            f"end_time: {end}\n"
+            "transcriber_version: v0.3\n"
+            "language: de\n"
+            "---\n\n# Recording\n\nPrivate fixture content\n", encoding="utf-8")
+        return path
+
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
+             "--verbose", *args],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def test_agent_config_created_and_used(self) -> None:
+        self.transcript()
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        agent_file = self.vault / ".opencode" / "agents" / "transcriber-summary.md"
+        self.assertTrue(agent_file.is_file())
+        text = agent_file.read_text(encoding="utf-8")
+        self.assertIn("effect: deny", text)
+        self.assertIn("zotero_*", text)
+        self.assertIn('resource: "transcriptions/*"', text)
+        self.assertTrue((self.notes / "Summaries.base").is_file())
+        argv = self.args_file.read_text(encoding="utf-8")
+        self.assertIn("--agent transcriber-summary", argv)
+        # The agent runs with the vault as working directory.
+        self.assertIn(str(self.vault), result.stderr)
+
+    def test_single_summary_carries_times_and_version(self) -> None:
+        self.transcript()
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = self.notes / "Summary from 2026-10-26 1750 + 000021.md"
+        self.assertTrue(summary.is_file())
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("start_time: 17:50", text)
+        self.assertIn("end_time: 17:51", text)
+        self.assertRegex(text, r"transcriber_version: \S+")
+        self.assertIn('prev: "[[Transcript from 2026-10-26 1750 + 000021]]"', text)
+        self.assertIn("languages: [de]", text)
+
+    def test_multi_meeting_split_creates_separate_notes(self) -> None:
+        transcript = self.transcript()
+        self.output_file.write_text(
+            "START: 2026-10-26 17:00\n"
+            "END: 2026-10-26 17:15\n"
+            "# First meeting\n\nContent one.\n\n"
+            "LANGUAGE: de\n"
+            "<<<NEW-MEETING>>>\n"
+            "START: 2026-10-26 19:30\n"
+            "END: 2026-10-26 19:45\n"
+            "# Second meeting\n\nContent two.\n\n"
+            "LANGUAGE: de, en\n",
+            encoding="utf-8")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = self.notes / "Summary from 2026-10-26 1700 + 001500.md"
+        second = self.notes / "Summary from 2026-10-26 1930 + 001500.md"
+        self.assertTrue(first.is_file(), result.stdout + result.stderr)
+        self.assertTrue(second.is_file())
+        one = first.read_text(encoding="utf-8")
+        two = second.read_text(encoding="utf-8")
+        self.assertIn("# First meeting", one)
+        self.assertNotIn("<<<NEW-MEETING>>>", one)
+        self.assertNotIn("START:", one)
+        self.assertIn('source: "Transcript from 2026-10-26 1750 + 000021.md"', one)
+        self.assertIn('prev: "[[Transcript from 2026-10-26 1750 + 000021]]"', one)
+        self.assertIn("up: \"[[2026-10-26]]\"", one)
+        self.assertIn("start_time: 17:00", one)
+        self.assertIn("start_time: 19:30", two)
+        self.assertIn("languages: [de, en]", two)
+        self.assertEqual(one.count("<<<NEW-MEETING>>>"), 0)
+        self.assertEqual(transcript.read_text(encoding="utf-8").count("# First"), 0)
+
+    def test_split_without_times_is_rejected(self) -> None:
+        transcript = self.transcript()
+        self.output_file.write_text(
+            "# First meeting\n\nA.\n<<<NEW-MEETING>>>\n# Second meeting\n\nB.\n",
+            encoding="utf-8")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("lacks START/END", result.stdout)
+        self.assertEqual(list(self.notes.glob("Summary*.md")), [])
+        self.assertTrue(transcript.is_file())
+
+    def test_summary_source_marks_transcript_processed(self) -> None:
+        transcript = self.transcript()
+        # A summary with a different name but the right `source` counts.
+        other = self.notes / "Summary from 2026-10-26 1700 + 001500.md"
+        other.write_text(
+            "---\ntype: recording/summary\n"
+            f'source: "{transcript.name}"\n'
+            'prev: "[[Transcript from 2026-10-26 1750 + 000021]]"\n'
+            "---\n\n# Manually split summary\n", encoding="utf-8")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("summaries: 0", result.stdout)
+        self.assertNotIn("summarizing", result.stdout)
+        self.assertTrue(other.is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()
