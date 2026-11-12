@@ -14,6 +14,14 @@ Configuration comes from environment variables (set in run.sh):
 - TRANSCRIBER_MODEL    whisper model size (tiny, base, small, medium, large-v3)
 - TRANSCRIBER_TZ       IANA time zone for timestamps
 - TRANSCRIBER_LANGUAGE optional forced language code (de, en, ...)
+
+Timestamps: the embedded media `creation_time` is the moment the recording
+ENDED, so the recording start is computed as end minus duration.  Titles and
+readable times use the 24-hour `HH:MM` form; file names cannot contain ':'
+and therefore use compact `HHMM` / `HHMMSS` numbers instead.
+
+The version (a git tag of the current commit if present, otherwise the short
+git hash) is recorded in each note as `transcriber_version`.
 """
 
 from __future__ import annotations
@@ -28,7 +36,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -79,21 +87,70 @@ def recorder_name(source: Path) -> str:
 
 
 def format_duration(seconds: float) -> str:
-    """Format a duration as H:MM:SS for use in file names and titles."""
+    """Format a duration as H:MM:SS for use in titles and body text."""
     total = int(round(seconds))
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def format_compact_duration(seconds: float) -> str:
+    """Duration as HHMMSS without separators, for use inside file names.
+
+    File names cannot contain ':' and the vault avoids '.' inside times, so
+    the compact number form is used there only.
+    """
+    total = int(round(seconds))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}{m:02d}{s:02d}"
+
+
 def format_clock(dt: datetime) -> str:
-    """Format a datetime as YYYY-MM-DD HH:MM."""
+    """Format a datetime as YYYY-MM-DD HH:MM (24-hour, German standard)."""
     return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def format_time_of_day(dt: datetime) -> str:
+    """Format only the clock time as HH:MM."""
+    return dt.strftime("%H:%M")
 
 
 def sanitize_filename(name: str) -> str:
     """Remove characters Windows/Obsidian do not allow in file names."""
     return re.sub(r'[\\/:*?"<>|]', ".", name).strip()
+
+
+_VERSION: str | None = None
+
+
+def version(project: Path | None = None) -> str:
+    """Version of the running transcriber.
+
+    Uses the git tag of the current commit if one exists (preferred form
+    `v<major>.<minor>`), otherwise the short commit hash. Falls back to
+    "unknown" outside a git repository.
+    """
+    global _VERSION
+    if _VERSION is not None:
+        return _VERSION
+    directory = str(project or Path(__file__).resolve().parent)
+    for git_args in (
+        ["describe", "--tags", "--exact-match", "HEAD"],
+        ["rev-parse", "--short", "HEAD"],
+    ):
+        try:
+            out = subprocess.run(["git", "-C", directory, *git_args],
+                                 capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if out.returncode == 0 and out.stdout.strip():
+            _VERSION = out.stdout.strip().splitlines()[0]
+            break
+    else:
+        _VERSION = "unknown"
+    LOG.debug("Transcriber version: %s", _VERSION)
+    return _VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -104,12 +161,16 @@ def sanitize_filename(name: str) -> str:
 @dataclass
 class Meta:
     duration: float | None
-    recorded_at: datetime | None  # timezone-aware, converted to target tz
+    # Both timezone-aware, converted to the target time zone.  Note:
+    # creation_time marks when the recording ENDED; started_at is computed
+    # as ended_at minus duration when a duration is available.
+    started_at: datetime | None
+    ended_at: datetime | None
 
 
 def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
     """Read duration and creation_time from an audio file using ffprobe."""
-    meta = Meta(duration=None, recorded_at=None)
+    meta = Meta(duration=None, started_at=None, ended_at=None)
     if shutil.which("ffprobe") is None:
         LOG.warning("ffprobe not found; duration and embedded date unavailable")
         return meta
@@ -146,6 +207,7 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
         pass
 
     # creation_time may live in the container tags or in stream tags.
+    # Windows Sound Recorder / StreamTap store the recording END time there.
     creation = fmt.get("tags", {}).get("creation_time")
     if not creation:
         for stream in data.get("streams", []):
@@ -153,16 +215,24 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
             if creation:
                 break
     if creation:
-        meta.recorded_at = parse_creation_time(creation, tz)
+        meta.ended_at = parse_creation_time(creation, tz)
 
     # Fall back to the file modification time if there is no embedded date.
-    if meta.recorded_at is None:
+    if meta.ended_at is None:
         LOG.debug("No usable creation_time in %s; using file modification time", path.name)
-        meta.recorded_at = datetime.fromtimestamp(
+        meta.ended_at = datetime.fromtimestamp(
             path.stat().st_mtime, tz=timezone.utc
         ).astimezone(tz)
-    LOG.debug("Metadata in %.1fs: duration=%s; creation_time=%s; recorded_at=%s",
-              time.monotonic() - started, meta.duration, creation, meta.recorded_at)
+
+    # The start time is what people care about: end minus duration.
+    if meta.duration is not None and meta.duration > 0:
+        meta.started_at = meta.ended_at - timedelta(seconds=meta.duration)
+    else:
+        LOG.debug("No duration for %s; treating end time as start time", path.name)
+        meta.started_at = meta.ended_at
+    LOG.debug("Metadata in %.1fs: duration=%s; creation_time=%s; started=%s; ended=%s",
+              time.monotonic() - started, meta.duration, creation,
+              meta.started_at, meta.ended_at)
     return meta
 
 
@@ -285,31 +355,67 @@ def transcribe(path: Path, model_name: str, language: str | None,
 
 
 def build_note(title: str, body: str, src: Path, recorder: str,
-               recorded_str: str, transcribed_str: str, dur_str: str,
-               model_name: str, language: str | None) -> str:
-    day = recorded_str[:10] if recorded_str[:4].isdigit() else None
+               started: datetime | None, ended: datetime | None,
+               transcribed_str: str, dur_str: str, version_str: str,
+               speech_model: str, language: str | None,
+               participants: int | None = None) -> str:
+    day = started.strftime("%Y-%m-%d") if started else None
     lines = [
         "---",
         "type: recording/transcript",
         f"source: \"{src.name}\"",
         f"recorder: \"{recorder}\"",
-        f"recorded: {recorded_str}",
+        f"recorded: {format_clock(started) if started else 'unknown'}",
+    ]
+    if started is not None:
+        lines.append(f"start_time: {format_time_of_day(started)}")
+    if ended is not None:
+        lines.append(f"end_time: {format_time_of_day(ended)}")
+    if participants is not None:
+        lines.append(f"participants: {participants}")
+    lines += [
         f"duration: \"{dur_str}\"",
         f"transcribed: {transcribed_str}",
-        f"model: {model_name}",
+        f"transcriber_version: {version_str}",
+        f"speech_model: \"{speech_model}\"",
         f"language: {language or 'auto'}",
         "tags: transcripts/full",
         "---",
         "",
         f"# {title}",
     ]
-    if day:
-        lines.append(f"Recorded on [[{day}]] at {recorded_str[11:]}.")
+    if day and started is not None:
+        if ended is not None and ended > started:
+            lines.append(f"Recorded on [[{day}]] from {format_time_of_day(started)} "
+                         f"to {format_time_of_day(ended)} ({dur_str}).")
+        else:
+            lines.append(f"Recorded on [[{day}]] at {format_time_of_day(started)}.")
     lines.append("")
     if body:
         lines.append(body)
         lines.append("")
     return "\n".join(lines)
+
+
+def note_title(started: datetime | None, duration: float | None,
+               transcribed: datetime) -> str:
+    """Human-readable title; readable times use HH:MM colons."""
+    if started is not None:
+        return (f"Transcript from {format_clock(started)}"
+                f" + {format_duration(duration or 0)}")
+    return (f"Transcript transcribed on {format_clock(transcribed)}"
+            f" + {format_duration(duration or 0)}")
+
+
+def note_stem(started: datetime | None, duration: float | None,
+              transcribed: datetime) -> str:
+    """File name stem for the same title; compact HHMM/HHMMSS because file
+    names cannot contain ':' and times in names use no separator."""
+    if started is not None:
+        return (f"Transcript from {started.strftime('%Y-%m-%d')} "
+                f"{started.strftime('%H%M')} + {format_compact_duration(duration or 0)}")
+    return (f"Transcript transcribed on {transcribed.strftime('%Y-%m-%d')} "
+            f"{transcribed.strftime('%H%M')} + {format_compact_duration(duration or 0)}")
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
         die("faster-whisper is not installed. Run: uv sync")
 
     taken = set(notes)
+    version_str = version()
     transcribed = 0
     for f, app in pending:
         started = time.monotonic()
@@ -417,20 +524,16 @@ def main(argv: list[str] | None = None) -> int:
         if meta.duration is None:
             LOG.warning("No duration detected for %s, using 0", f.name)
 
-        transcribed_str = format_clock(datetime.now(tz))
-        if meta.recorded_at is not None and meta.duration is not None:
-            title = (f"Transcript from {format_clock(meta.recorded_at)}"
-                     f" + {format_duration(meta.duration)}")
-        else:
-            # Fallback when the file carries no usable metadata.
-            title = (f"Transcript transcribed on {transcribed_str}"
-                     f" + {format_duration(meta.duration or 0)}")
+        now = datetime.now(tz)
+        transcribed_str = format_clock(now)
+        title = note_title(meta.started_at, meta.duration, now)
+        stem = note_stem(meta.started_at, meta.duration, now)
 
         owned = sorted(name for name, src in notes.items() if src == f.name)
         if owned and args.force:
             dest_path = dest / owned[0]  # overwrite the existing own note
         else:
-            dest_path = free_variant(dest, sanitize_filename(title), taken)
+            dest_path = free_variant(dest, sanitize_filename(stem), taken)
 
         LOG.debug("Transcript destination: %s", dest_path)
         body, detected = transcribe(f, model_name, language, args.timestamps)
@@ -439,10 +542,12 @@ def main(argv: list[str] | None = None) -> int:
             body=body,
             src=f,
             recorder=app,
-            recorded_str=format_clock(meta.recorded_at) if meta.recorded_at else "unknown",
+            started=meta.started_at,
+            ended=meta.ended_at,
             transcribed_str=transcribed_str,
             dur_str=format_duration(meta.duration or 0),
-            model_name=model_name,
+            version_str=version_str,
+            speech_model=f"local/{model_name}",
             language=language or detected,
         )
 
