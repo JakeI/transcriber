@@ -14,6 +14,9 @@ Configuration comes from environment variables (set in run.sh):
 - TRANSCRIBER_MODEL    whisper model size (tiny, base, small, medium, large-v3)
 - TRANSCRIBER_TZ       IANA time zone for timestamps
 - TRANSCRIBER_LANGUAGE optional forced language code (de, en, ...)
+- TRANSCRIBER_ENGINE  transcription engine: local (faster-whisper, default)
+                      or kit (KIT KI-Toolbox hosted API, key in
+                      ~/.config/transcriber/kit-api-key)
 
 Timestamps: the embedded media `creation_time` is the moment the recording
 ENDED, so the recording start is computed as end minus duration.  Titles and
@@ -297,32 +300,21 @@ def free_variant(dest: Path, stem: str, taken: set[str]) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Transcription (faster-whisper)
+# Transcription
 # ---------------------------------------------------------------------------
 
 
-def transcribe(path: Path, model_name: str, language: str | None,
-               timestamps: bool) -> tuple[str, str]:
-    """Transcribe an audio file; returns (markdown text, detected language)."""
-    from faster_whisper import WhisperModel  # deferred: slow import
+def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
+    """Join transcript segments into paragraphs.
 
-    started = time.monotonic()
-    LOG.debug("Loading Whisper model=%s; device=cpu; compute_type=int8", model_name)
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    LOG.debug("Whisper model loaded in %.1fs; transcribing %s (language=%s)",
-              time.monotonic() - started, path, language or "auto")
-
-    segments, info = model.transcribe(
-        str(path), language=language, vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-    )
-    detected = info.language or "unknown"
-    log(f"  detected language: {detected} "
-        f"(probability {info.language_probability:.2f})")
-
+    Segments are dicts with `start`, `end`, `text` and an optional
+    `speaker` label.  A new paragraph starts after a silence gap or when
+    the speaker changes; speaker changes are marked with bold labels.
+    """
     parts: list[str] = []
     buffer: list[str] = []
     last_end = 0.0
+    last_speaker: str | None = None
 
     def flush() -> None:
         if not buffer:
@@ -332,21 +324,61 @@ def transcribe(path: Path, model_name: str, language: str | None,
             parts.append(text)
         buffer.clear()
 
-    count = 0
-    for seg in segments:
-        count += 1
-        if buffer and seg.start - last_end > PARAGRAPH_GAP:
+    for count, seg in enumerate(segments, 1):
+        speaker = seg.get("speaker")
+        if buffer and (seg["start"] - last_end > PARAGRAPH_GAP
+                       or (speaker and speaker != last_speaker)):
             flush()
-        stamp = f"[{format_duration(seg.start)}] " if timestamps else ""
-        buffer.append(f"{stamp}{seg.text}")
-        last_end = seg.end
-        LOG.debug("Whisper segment %s: %.1fs-%.1fs (%.1fs elapsed)",
-                  count, seg.start, seg.end, time.monotonic() - started)
+        stamp = f"[{format_duration(seg['start'])}] " if timestamps else ""
+        label = f"**{speaker}:** " if speaker and speaker != last_speaker else ""
+        buffer.append(f"{stamp}{label}{seg['text']}")
+        last_end = seg["end"]
+        last_speaker = speaker
+        LOG.debug("Segment %s: %.1fs-%.1fs (speaker=%s)",
+                  count, seg["start"], seg["end"], speaker or "-")
     flush()
+    return "\n\n".join(parts).strip()
 
-    LOG.debug("Whisper finished: %s segments; %.1fs elapsed", count,
-              time.monotonic() - started)
-    return "\n\n".join(parts).strip(), detected
+
+def transcribe(path: Path, model_name: str, language: str | None,
+               timestamps: bool, engine: str) -> tuple[str, str, str]:
+    """Transcribe an audio file.
+
+    Returns (markdown text, detected language, speech model label).
+    """
+    if engine == "kit":
+        import engine_kit  # deferred: local engine stays independent
+
+        LOG.debug("Transcribing via KIT toolbox API: %s", path)
+        kit = engine_kit.transcribe_kit(str(path), language=language)
+        segments = kit["segments"]
+        detected = kit.get("language") or "unknown"
+        log(f"  detected language: {detected}")
+        label = f"kit/{kit.get('model') or 'unknown'}"
+    else:
+        from faster_whisper import WhisperModel  # deferred: slow import
+
+        started = time.monotonic()
+        LOG.debug("Loading Whisper model=%s; device=cpu; compute_type=int8",
+                  model_name)
+        model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        LOG.debug("Whisper model loaded in %.1fs; transcribing %s (language=%s)",
+                  time.monotonic() - started, path, language or "auto")
+
+        raw_segments, info = model.transcribe(
+            str(path), language=language, vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+        )
+        detected = info.language or "unknown"
+        log(f"  detected language: {detected} "
+            f"(probability {info.language_probability:.2f})")
+        segments = [{"start": seg.start, "end": seg.end, "text": seg.text}
+                    for seg in raw_segments]
+        LOG.debug("Whisper finished: %s segments; %.1fs elapsed",
+                  len(segments), time.monotonic() - started)
+        label = f"local/{model_name}"
+
+    return segments_to_markdown(segments, timestamps), detected, label
 
 
 # ---------------------------------------------------------------------------
@@ -430,6 +462,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "environment variables (see module docstring).")
     p.add_argument("--model", default=None,
                    help="override TRANSCRIBER_MODEL")
+    p.add_argument("--engine", choices=("local", "kit"), default=None,
+                   help="transcription engine: local faster-whisper or the "
+                        "KIT KI-Toolbox API (override TRANSCRIBER_ENGINE)")
     p.add_argument("--language", default=None,
                    help="override TRANSCRIBER_LANGUAGE (e.g. 'en', 'de')")
     p.add_argument("--tz", default=None,
@@ -459,6 +494,10 @@ def main(argv: list[str] | None = None) -> int:
     source = resolve(None, "TRANSCRIBER_SOURCE", required=True)
     dest = Path(resolve(None, "TRANSCRIPTS_DIR", required=True))
     model_name = resolve(args.model, "TRANSCRIBER_MODEL", required=True)
+    engine = (resolve(args.engine, "TRANSCRIBER_ENGINE") or "local").lower()
+    if engine not in ("local", "kit"):
+        die(f"unknown transcription engine: {engine} (use local or kit)")
+    LOG.debug("Engine: %s", engine)
     tz_name = resolve(args.tz, "TRANSCRIBER_TZ", required=True)
     language = resolve(args.language, "TRANSCRIBER_LANGUAGE")
 
@@ -509,10 +548,11 @@ def main(argv: list[str] | None = None) -> int:
         result("transcripts: 0")
         return 0
 
-    try:
-        import faster_whisper  # noqa: F401  (only check availability)
-    except ImportError:
-        die("faster-whisper is not installed. Run: uv sync")
+    if engine == "local":
+        try:
+            import faster_whisper  # noqa: F401  (only check availability)
+        except ImportError:
+            die("faster-whisper is not installed. Run: uv sync")
 
     taken = set(notes)
     version_str = version()
@@ -536,7 +576,8 @@ def main(argv: list[str] | None = None) -> int:
             dest_path = free_variant(dest, sanitize_filename(stem), taken)
 
         LOG.debug("Transcript destination: %s", dest_path)
-        body, detected = transcribe(f, model_name, language, args.timestamps)
+        body, detected, speech_model = transcribe(
+            f, model_name, language, args.timestamps, engine)
         note = build_note(
             title=title,
             body=body,
@@ -547,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
             transcribed_str=transcribed_str,
             dur_str=format_duration(meta.duration or 0),
             version_str=version_str,
-            speech_model=f"local/{model_name}",
+            speech_model=speech_model,
             language=language or detected,
         )
 

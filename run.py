@@ -161,6 +161,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="OpenCode timeout in seconds (overrides SUMMARY_TIMEOUT)")
     transcriber = parser.add_argument_group("transcription options")
     transcriber.add_argument("--model", help="override TRANSCRIBER_MODEL")
+    transcriber.add_argument("--engine", choices=("local", "kit"),
+                             help="override TRANSCRIBER_ENGINE")
     transcriber.add_argument("--language", help="override TRANSCRIBER_LANGUAGE")
     transcriber.add_argument("--tz", help="override TRANSCRIBER_TZ")
     transcriber.add_argument("--timestamps", action="store_true",
@@ -236,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         common = mode + (["--dry-run"] if args.dry_run else [])
         if args.step in ("all", "transcribe"):
             options = common.copy()
-            for name in ("model", "language", "tz"):
+            for name in ("model", "engine", "language", "tz"):
                 if getattr(args, name) is not None:
                     options += [f"--{name}", getattr(args, name)]
             for name in ("timestamps", "force"):
