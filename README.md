@@ -11,8 +11,9 @@ audio recordings into Obsidian notes:
   notes by sending them to an AI model through the `opencode` CLI
   (self-hosted KIT KI-Toolbox model by default).
 
-`run.sh` sets all configuration once and calls the two applications one
-after the other. It is the only command you normally need.
+`run.sh` sets all configuration once and launches `run.py`, the command-line
+runner. It calls the two applications one after the other as independent
+processes. `run.sh` is the only command you normally need.
 
 [faster-whisper]: https://github.com/SYSTRAN/faster-whisper
 
@@ -37,16 +38,75 @@ The first transcriber run downloads the selected Whisper model into
 
 ```sh
 ./run.sh                    # transcribe new recordings + generate missing summaries
-./run.sh --dry-run          # see what would be transcribed
-./run.sh -v                 # full verbose progress output
+./run.sh --help             # all runner options
+./run.sh --dry-run          # check both steps; no model calls or new notes
+./run.sh --verbose          # timestamped debug output, progress, and tracebacks
+./run.sh --step summarize --verbose   # debug only summary generation
+./run.sh --verbose --log-file /tmp/opencode/transcriber-debug.log
 TRANSCRIBER_MODEL=large-v3 ./run.sh   # higher transcription quality
 ```
 
 By default the output is minimal — one `transcripts: N` and one
 `summaries: N` line — so it can be shown directly in an Obsidian balloon
 notification (e.g. via the *Shell Commands* plugin). Warnings and errors are
-still printed when they occur. Use `run.sh -v` for detailed progress; extra
-arguments (like `--dry-run`) are forwarded to the transcriber.
+still printed when they occur. Use `-v` / `--verbose` for debugging. Options
+can appear in any order. Output streams as work proceeds rather than being
+held until an entire step finishes.
+
+### Runner options
+
+| Option | Description |
+| --- | --- |
+| `-v`, `--verbose` | Debug diagnostics and tracebacks from both applications |
+| `-q`, `--quiet` | Counts and errors only (the default, suitable for Obsidian) |
+| `--step all` | Run both steps (default) |
+| `--step transcribe` | Run only transcription |
+| `--step summarize` | Run only summary generation |
+| `--dry-run` | Inspect both steps without writing notes or calling models |
+| `--limit N` | Generate at most N missing summaries |
+| `--summary-model MODEL` | Override `SUMMARY_MODEL` for this run |
+| `--timeout SECONDS` | Override the per-summary OpenCode timeout |
+| `--log-file PATH` | Append all runner and child output to a file outside the vault |
+
+The runner also accepts the transcription options below (`--model`,
+`--language`, `--tz`, `--timestamps`, `--force`) and forwards them only to the
+transcriber. `--dry-run` reports current filesystem work; it cannot predict
+summaries for transcripts that have not been created yet.
+
+### Debugging a failing summarizer
+
+From WSL:
+
+```sh
+./run.sh --verbose --step summarize --limit 1 \
+  --log-file /tmp/opencode/transcriber-debug.log
+```
+
+From cmd.exe or Obsidian:
+
+```bat
+wsl.exe -d Ubuntu -- /mnt/d/val/note/transcriber/run.sh --verbose --step summarize --limit 1 --log-file /tmp/opencode/transcriber-debug.log
+```
+
+Verbose mode shows:
+
+- Python and tool executable paths, working directories, and selected configuration.
+- Which recordings/transcripts are pending or skipped, and why.
+- The OpenCode version, model, command, timeout, and prompt size in UTF-8 bytes.
+- Waiting messages every 15 seconds while OpenCode is running.
+- OpenCode stderr, exit status, elapsed time, and tracebacks on failure.
+
+Prompts, transcript bodies, successful summary bodies, and the full environment
+are not dumped to logs. Common credential formats in tool errors are redacted;
+still review logs before sharing because filenames and provider errors may
+contain private information. Log files are optional diagnostics, not processing
+state; they are never needed for deciding which files to process.
+
+Any failed summary makes the command exit nonzero, even if other summaries
+succeeded. Successful counts are still reported. Failed summaries remain
+missing and are retried on the next run. Non-markdown or empty OpenCode output
+is reported as an error instead of being saved as a bogus summary. Increase
+`--timeout` for slow model calls if needed. Existing summaries remain untouched.
 
 Both applications are **stateless**: every run inspects the file system only.
 
@@ -71,7 +131,10 @@ pre-setting the variable before calling `run.sh`):
 | `TRANSCRIBER_MODEL`    | whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `TRANSCRIBER_TZ`       | IANA time zone for timestamps (default `Europe/Berlin`)        |
 | `TRANSCRIBER_LANGUAGE` | optional forced language code (empty = auto-detect)            |
-| `SUMMARY_MODEL`        | opencode model for summaries (`provider/model`)                |
+| `SUMMARY_MODEL`        | opencode model for summaries (default `kit/kit.mistral-small-4-119b-a8b`) |
+| `SUMMARY_TIMEOUT`      | per-summary OpenCode timeout in seconds (default `900`)        |
+| `OPENCODE_BIN`         | OpenCode executable (default `$HOME/.opencode/bin/opencode`)   |
+| `OPENCODE_WORKDIR`     | OpenCode scratch directory, outside the vault (default `/tmp/opencode`) |
 
 Note: `run.sh` also adds `~/.opencode/bin` and `~/.local/bin` to `PATH`
 itself, so it works even from non-login shells such as
@@ -89,6 +152,7 @@ Task Scheduler, cron or the Obsidian Shell Commands plugin.
 | `--force`      | Re-transcribe recordings that already have a note    |
 | `--dry-run`    | Only list what would be transcribed                  |
 | `--quiet`      | Only print the final count line (used by run.sh)     |
+| `-v`, `--verbose` | Debug diagnostics and error tracebacks          |
 
 `small` is a good CPU trade-off; use `large-v3` for maximum quality on a
 longer session. If a short clip is mis-detected (e.g. German heard as
@@ -101,6 +165,13 @@ English), force it with `TRANSCRIBER_LANGUAGE=de` or `--language de`.
 | `--limit N` | Only summarize the first N pending transcripts    |
 | `--dry-run` | Only list what would be summarized                |
 | `--quiet`   | Only print the final count line (used by run.sh)  |
+| `-v`, `--verbose` | Debug diagnostics, tool output, and tracebacks |
+| `--timeout SECONDS` | Override `SUMMARY_TIMEOUT`                  |
+
+The two Python applications can still be run independently with
+`uv run transcriber.py ...` or `uv run summarizer.py ...`, provided their
+environment variables are set. Using `run.sh --step ...` is the convenient
+way to run just one while retaining the shared configuration.
 
 ## Transcript notes
 
@@ -149,9 +220,15 @@ Recorded on [[2026-10-26]] at 20:48.
 that have no matching `Summary from ...` note and generates one for each.
 The transcript — together with the list of all vault page names as context —
 is sent to the AI model configured in `SUMMARY_MODEL` (by default
-`kit/kit-local-for-opencode` from the KIT KI-Toolbox).
+`kit/kit.mistral-small-4-119b-a8b`, the self-hosted Mistral Small 4 from the
+KIT KI-Toolbox). This explicit model replaces the general OpenCode preset
+for more responsive summary generation; actual latency depends on transcript
+length and server load. Override it with `--summary-model MODEL` or the
+`SUMMARY_MODEL` environment variable. The prompt is supplied through stdin,
+not a command-line argument, so long transcripts and vault listings do not
+hit the operating system's argument-size limit.
 
-The prompt asks the model to produce:
+The prompt suggests the following structure, adapting it to the content:
 
 1. a descriptive title,
 2. a `## Participants` markdown table, linking people with the vault's
@@ -159,6 +236,11 @@ The prompt asks the model to produce:
    when a matching vault page exists,
 3. a short `## Summary` (at most 3-5 sentences),
 4. concise `## Details` bullet points, grouped by topic.
+
+These sections are optional, not a mandatory template. Trivial recordings
+may need only a title and a few sentences. The model must not invent
+participants or task assignees, and should distinguish actual attendees
+from people who were merely discussed when that is known.
 
 Dates and deadlines must be formatted as `[[YYYY-MM-DD]]`; mermaid diagrams
 are allowed when they genuinely help; the model reports the meeting
@@ -178,7 +260,7 @@ prev: "[[Transcript from 2026-10-26 20.48 + 00.00.55]]"
 languages: [en]
 tags: transcripts/summary
 generated: 2026-10-26 20:51
-model: kit/kit-local-for-opencode
+model: kit/kit.mistral-small-4-119b-a8b
 ---
 ```
 
@@ -194,8 +276,8 @@ Existing files are never modified or deleted by either application:
 - Transcripts are only written for recordings that have no note yet (with
   `--force`, an existing note owned by that recording is overwritten —
   nothing else is touched).
-- Summaries are only written when the target file does not exist yet; the
-  existence is re-checked immediately before writing.
+- Summaries are created using exclusive file creation: even a note that
+  appears during generation cannot be overwritten by a concurrent run.
 
 Manual edits to any note are therefore safe between runs.
 
@@ -257,7 +339,19 @@ Practical options for this workflow, roughly from least to most intrusive:
 | File             | Purpose                                              |
 | ---------------- | ---------------------------------------------------- |
 | `run.sh`         | single entry point; all configuration lives here     |
+| `run.py`         | CLI, step selection, streaming output, optional log file |
+| `diagnostics.py` | shared logging and credential redaction              |
 | `transcriber.py` | recordings → transcript notes (Whisper)              |
 | `summarizer.py`  | transcript notes → AI summaries (opencode)           |
 | `pyproject.toml` | uv project definition (dependencies)                 |
 | `uv.lock`        | locked dependency versions                           |
+| `tests/test_cli.py` | CLI regression tests with fixture notes and a fake OpenCode |
+
+## Tests
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
+
+Tests use temporary directories under `/tmp/opencode` and a fake model
+executable. They do not modify the real vault or call a real AI model.

@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from diagnostics import configure, redact
 
 AUDIO_EXTENSIONS = {".m4a", ".wav", ".mp3", ".wma", ".flac", ".ogg", ".opus",
                     ".mka"}
@@ -38,11 +42,12 @@ AUDIO_EXTENSIONS = {".m4a", ".wav", ".mp3", ".wma", ".flac", ".ogg", ".opus",
 PARAGRAPH_GAP = 2.0
 
 NOTE_PREFIX = "Transcript from "
+LOG = logging.getLogger("recordings.transcriber")
+VERBOSE = False
 
 
 def log(msg: str) -> None:
-    if not QUIET:
-        print(msg, flush=True)
+    LOG.info(msg)
 
 
 def result(msg: str) -> None:
@@ -50,11 +55,8 @@ def result(msg: str) -> None:
     print(msg, flush=True)
 
 
-QUIET = False
-
-
 def die(msg: str, code: int = 1) -> None:
-    print(f"error: {msg}", file=sys.stderr, flush=True)
+    LOG.error(msg)
     sys.exit(code)
 
 
@@ -109,19 +111,23 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
     """Read duration and creation_time from an audio file using ffprobe."""
     meta = Meta(duration=None, recorded_at=None)
     if shutil.which("ffprobe") is None:
-        log("warning: ffprobe not found, using file timestamps only")
+        LOG.warning("ffprobe not found; duration and embedded date unavailable")
         return meta
 
+    started = time.monotonic()
+    LOG.debug("Probing metadata: %s (ffprobe=%s)", path, shutil.which("ffprobe"))
     try:
         out = subprocess.run(
             [
-                "ffprobe", "-v", "quiet", "-print_format", "json",
+                "ffprobe", "-v", "error", "-print_format", "json",
                 "-show_format", "-show_streams", str(path),
             ],
             capture_output=True, text=True, check=True, timeout=30,
         ).stdout
     except (subprocess.SubprocessError, OSError) as exc:
-        log(f"warning: ffprobe failed for {path.name}: {exc}")
+        detail = getattr(exc, "stderr", None) or str(exc)
+        LOG.warning("ffprobe failed for %s: %s", path.name, redact(detail))
+        LOG.debug("ffprobe traceback", exc_info=True)
         return meta
 
     data = json.loads(out or "{}")
@@ -151,9 +157,12 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
 
     # Fall back to the file modification time if there is no embedded date.
     if meta.recorded_at is None:
+        LOG.debug("No usable creation_time in %s; using file modification time", path.name)
         meta.recorded_at = datetime.fromtimestamp(
             path.stat().st_mtime, tz=timezone.utc
         ).astimezone(tz)
+    LOG.debug("Metadata in %.1fs: duration=%s; creation_time=%s; recorded_at=%s",
+              time.monotonic() - started, meta.duration, creation, meta.recorded_at)
     return meta
 
 
@@ -189,7 +198,8 @@ def note_source(path: Path) -> str:
     """The recording a transcript note belongs to (frontmatter `source`)."""
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except OSError as exc:
+        LOG.warning("Cannot read transcript source from %s: %s", path, exc)
         return ""
     m = re.search(r'^source:\s*"?(.+?)"?\s*$', text, re.MULTILINE)
     return m.group(1) if m else ""
@@ -201,6 +211,7 @@ def existing_notes(dest: Path) -> dict[str, str]:
     if dest.is_dir():
         for note in dest.glob(f"{NOTE_PREFIX}*.md"):
             notes[note.name] = note_source(note)
+            LOG.debug("Existing transcript: %s; source=%s", note.name, notes[note.name])
     return notes
 
 
@@ -225,7 +236,11 @@ def transcribe(path: Path, model_name: str, language: str | None,
     """Transcribe an audio file; returns (markdown text, detected language)."""
     from faster_whisper import WhisperModel  # deferred: slow import
 
+    started = time.monotonic()
+    LOG.debug("Loading Whisper model=%s; device=cpu; compute_type=int8", model_name)
     model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    LOG.debug("Whisper model loaded in %.1fs; transcribing %s (language=%s)",
+              time.monotonic() - started, path, language or "auto")
 
     segments, info = model.transcribe(
         str(path), language=language, vad_filter=True,
@@ -247,14 +262,20 @@ def transcribe(path: Path, model_name: str, language: str | None,
             parts.append(text)
         buffer.clear()
 
+    count = 0
     for seg in segments:
+        count += 1
         if buffer and seg.start - last_end > PARAGRAPH_GAP:
             flush()
         stamp = f"[{format_duration(seg.start)}] " if timestamps else ""
         buffer.append(f"{stamp}{seg.text}")
         last_end = seg.end
+        LOG.debug("Whisper segment %s: %.1fs-%.1fs (%.1fs elapsed)",
+                  count, seg.start, seg.end, time.monotonic() - started)
     flush()
 
+    LOG.debug("Whisper finished: %s segments; %.1fs elapsed", count,
+              time.monotonic() - started)
     return "\n\n".join(parts).strip(), detected
 
 
@@ -315,13 +336,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="only show what would be transcribed")
     p.add_argument("--quiet", action="store_true",
                    help="suppress progress output; only print the final count")
-    return p.parse_args(argv)
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="show debug diagnostics and error tracebacks")
+    args = p.parse_args(argv)
+    if args.quiet and args.verbose:
+        p.error("--quiet and --verbose cannot be combined")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    global QUIET
-    QUIET = args.quiet
+    global VERBOSE
+    VERBOSE = args.verbose
+    configure(verbose=args.verbose, quiet=args.quiet)
 
     source = resolve(None, "TRANSCRIBER_SOURCE", required=True)
     dest = Path(resolve(None, "TRANSCRIPTS_DIR", required=True))
@@ -333,7 +360,8 @@ def main(argv: list[str] | None = None) -> int:
     sources = [Path(p) for p in source.split(":") if p.strip()]
     if not sources:
         die("no recordings folders configured in TRANSCRIBER_SOURCE")
-    dest.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
     try:
         tz = ZoneInfo(tz_name)
     except Exception:
@@ -341,13 +369,15 @@ def main(argv: list[str] | None = None) -> int:
 
     recordings: list[tuple[Path, str]] = []
     for src_dir in sources:
+        LOG.debug("Scanning source folder: %s", src_dir)
         if not src_dir.is_dir():
-            log(f"warning: recordings folder not found, skipping: {src_dir}")
+            LOG.warning("Recordings folder not found, skipping: %s", src_dir)
             continue
         app = recorder_name(src_dir)
         for f in sorted(src_dir.iterdir()):
             if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS:
                 recordings.append((f, app))
+                LOG.debug("Found recording: %s (%s, %s bytes)", f, app, f.stat().st_size)
     recordings.sort(key=lambda item: item[0])
     if not recordings:
         log("no audio files found in recordings folder(s)")
@@ -356,6 +386,10 @@ def main(argv: list[str] | None = None) -> int:
 
     notes = existing_notes(dest)
     sources_done = set(notes.values())
+    for f, _ in recordings:
+        LOG.debug("%s: %s", f.name,
+                  "forced" if args.force else "skip (existing transcript source matches)"
+                  if f.name in sources_done else "pending (no transcript source matches)")
     pending = [(f, app) for f, app in recordings
                if args.force or f.name not in sources_done]
     log(f"{len(pending)} of {len(recordings)} recording(s) to transcribe")
@@ -373,16 +407,15 @@ def main(argv: list[str] | None = None) -> int:
         import faster_whisper  # noqa: F401  (only check availability)
     except ImportError:
         die("faster-whisper is not installed. Run: uv sync")
-    except ImportError:
-        die("faster-whisper is not installed. Run: uv sync")
 
     taken = set(notes)
     transcribed = 0
     for f, app in pending:
+        started = time.monotonic()
         log(f"transcribing: {f.name} ({app})")
         meta = probe_metadata(f, tz)
         if meta.duration is None:
-            log("  warning: no duration detected, using 0")
+            LOG.warning("No duration detected for %s, using 0", f.name)
 
         transcribed_str = format_clock(datetime.now(tz))
         if meta.recorded_at is not None and meta.duration is not None:
@@ -399,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             dest_path = free_variant(dest, sanitize_filename(title), taken)
 
+        LOG.debug("Transcript destination: %s", dest_path)
         body, detected = transcribe(f, model_name, language, args.timestamps)
         note = build_note(
             title=title,
@@ -418,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
 
         notes[dest_path.name] = f.name
         transcribed += 1
-        log(f"  wrote: {dest_path}")
+        log(f"  wrote: {dest_path} ({time.monotonic() - started:.1f}s)")
 
     log(f"done: {transcribed} note(s) written")
     result(f"transcripts: {transcribed}")
@@ -426,4 +460,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        LOG.error("Interrupted")
+        sys.exit(130)
+    except Exception as exc:
+        LOG.error("Transcriber failed: %s", redact(str(exc)), exc_info=VERBOSE)
+        sys.exit(1)

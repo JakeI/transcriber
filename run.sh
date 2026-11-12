@@ -8,10 +8,9 @@
 # applications via environment variables.  Pre-setting a variable before
 # calling run.sh overrides the default below.
 #
-# Output is kept minimal so the result can be shown in an Obsidian balloon
-# (Shell Commands plugin): one line with the number of new transcripts and
-# one with the number of new summaries.  Call with -v / --verbose for full
-# progress output.
+# run.py is the command-line application. This file only bootstraps its
+# configuration and environment. Use --help for options, --verbose for
+# diagnostics, or no flags for the two Obsidian balloon count lines.
 set -e
 cd "$(dirname "$0")"
 
@@ -25,7 +24,11 @@ export VAULT_DIR="${VAULT_DIR:-/mnt/d/val/note/vault}"
 export TRANSCRIBER_MODEL="${TRANSCRIBER_MODEL:-small}"
 export TRANSCRIBER_TZ="${TRANSCRIBER_TZ:-Europe/Berlin}"
 export TRANSCRIBER_LANGUAGE="${TRANSCRIBER_LANGUAGE:-}"
-export SUMMARY_MODEL="${SUMMARY_MODEL:-kit/kit-local-for-opencode}"
+# Use an explicit KIT-hosted model rather than the general OpenCode preset.
+export SUMMARY_MODEL="${SUMMARY_MODEL:-kit/kit.mistral-small-4-119b-a8b}"
+export SUMMARY_TIMEOUT="${SUMMARY_TIMEOUT:-900}"
+export OPENCODE_BIN="${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}"
+export OPENCODE_WORKDIR="${OPENCODE_WORKDIR:-/tmp/opencode}"
 
 # Resolve uv explicitly: non-login WSL shells (e.g. `wsl -d Ubuntu -- ...`
 # from cmd.exe) do not read .profile, so ~/.local/bin is not on PATH.
@@ -37,23 +40,4 @@ if [ ! -x "$UV" ]; then
     exit 1
 fi
 
-if [ "$1" = "-v" ] || [ "$1" = "--verbose" ]; then
-    shift
-    "$UV" run transcriber.py "$@"
-    "$UV" run summarizer.py
-    exit 0
-fi
-
-# Quiet mode: capture everything; the scripts print a single count line plus
-# any warnings/errors, which is exactly what a balloon notification needs.
-out=$("$UV" run transcriber.py --quiet "$@" 2>&1) || status=$?
-echo "$out"
-if [ -n "$status" ] && [ "$status" -ne 0 ]; then
-    exit "$status"
-fi
-
-out=$("$UV" run summarizer.py --quiet 2>&1) || status=$?
-echo "$out"
-if [ -n "$status" ] && [ "$status" -ne 0 ]; then
-    exit "$status"
-fi
+exec "$UV" run --quiet python -u run.py "$@"
