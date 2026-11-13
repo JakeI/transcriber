@@ -1,19 +1,24 @@
 # transcriber
 
-Two small command-line applications (plus a single entry point) that turn
-audio recordings into Obsidian notes:
+A small pipeline that turns audio recordings into Obsidian notes:
 
 - **`transcriber.py`** — transcribes recordings made with the standard
-  Windows Sound Recorder app (and StreamTap recordings) using Whisper
-  ([faster-whisper]) and writes one markdown transcript note per recording
-  into the Obsidian vault.
-- **`summarizer.py`** — generates AI meeting summaries for those transcript
-  notes by sending them to an AI model through the `opencode` CLI
-  (self-hosted KIT KI-Toolbox model by default).
-
-`run.sh` sets all configuration once and launches `run.py`, the command-line
-runner. It calls the two applications one after the other as independent
-processes. `run.sh` is the only command you normally need.
+  Windows Sound Recorder app (and StreamTap recordings) into markdown
+  transcript notes in the vault. The default engine is local Whisper
+  ([faster-whisper]); `--engine kit` can instead use the KIT KI-Toolbox
+  hosted API. Speaker diarization ("who spoke when") runs automatically
+  on both engines.
+- **`summarizer.py`** — generates AI meeting summaries by running a
+  restricted `opencode` agent inside the vault (self-hosted KIT
+  KI-Toolbox model by default). One recording containing several distinct
+  meetings can produce one summary per meeting.
+- **`run.sh` / `run.py`** — the single entry point and CLI runner. It sets
+  all configuration once and launches the two applications one after the
+  other as independent processes. `run.sh` is the only command you
+  normally need.
+- **`status.py` / `monitor.py`** — a shared monitoring status file, a
+  `--status` command and a tiny local website showing it (see
+  [Monitoring](#monitoring)).
 
 [faster-whisper]: https://github.com/SYSTRAN/faster-whisper
 
@@ -31,8 +36,20 @@ Install dependencies:
 uv sync
 ```
 
-The first transcriber run downloads the selected Whisper model into
-`~/.cache/huggingface`.
+First-run downloads (cached afterwards):
+
+- the selected Whisper model into `~/.cache/huggingface` (local engine),
+- the resemblyzer speaker-embedding weights from a GitHub release
+  (diarization).
+
+### KIT API key (only needed for `--engine kit`)
+
+The KIT KI-Toolbox transcription key lives in
+`~/.config/transcriber/kit-api-key` (single line, `chmod 600`). It is
+never stored in the repo, logs or command lines, and is redacted from
+error messages. If the API answers `401 ... token is invalid`, regenerate
+the key in KI-Toolbox (*Profile → API Keys*) and update the file — no
+other configuration is needed.
 
 ## Usage
 
@@ -42,6 +59,8 @@ The first transcriber run downloads the selected Whisper model into
 ./run.sh --dry-run          # check both steps; no model calls or new notes
 ./run.sh --verbose          # timestamped debug output, progress, and tracebacks
 ./run.sh --step summarize --verbose   # debug only summary generation
+./run.sh --status           # show the last run's monitoring status
+./run.sh --monitor          # serve the status as a tiny local website
 ./run.sh --verbose --log-file /tmp/opencode/transcriber-debug.log
 TRANSCRIBER_MODEL=large-v3 ./run.sh   # higher transcription quality
 ```
@@ -67,11 +86,15 @@ held until an entire step finishes.
 | `--summary-model MODEL` | Override `SUMMARY_MODEL` for this run |
 | `--timeout SECONDS` | Override the per-summary OpenCode timeout |
 | `--log-file PATH` | Append all runner and child output to a file outside the vault |
+| `--status` | Print the last run's monitoring status and exit |
+| `--status-json` | With `--status`: print the raw status JSON |
+| `--monitor` | Serve the monitoring status at `http://localhost:8765` |
 
 The runner also accepts the transcription options below (`--model`,
-`--language`, `--tz`, `--timestamps`, `--force`) and forwards them only to the
-transcriber. `--dry-run` reports current filesystem work; it cannot predict
-summaries for transcripts that have not been created yet.
+`--engine`, `--no-diarization`, `--language`, `--tz`, `--timestamps`,
+`--force`) and forwards them only to the transcriber. `--dry-run` reports
+current filesystem work; it cannot predict summaries for transcripts that
+have not been created yet.
 
 ### Debugging a failing summarizer
 
@@ -92,7 +115,7 @@ Verbose mode shows:
 
 - Python and tool executable paths, working directories, and selected configuration.
 - Which recordings/transcripts are pending or skipped, and why.
-- The OpenCode version, model, command, timeout, and prompt size in UTF-8 bytes.
+- The OpenCode version, model, agent, command, timeout, and prompt size in UTF-8 bytes.
 - Waiting messages every 15 seconds while OpenCode is running.
 - OpenCode stderr, exit status, elapsed time, and tracebacks on failure.
 
@@ -104,17 +127,19 @@ state; they are never needed for deciding which files to process.
 
 Any failed summary makes the command exit nonzero, even if other summaries
 succeeded. Successful counts are still reported. Failed summaries remain
-missing and are retried on the next run. Non-markdown or empty OpenCode output
-is reported as an error instead of being saved as a bogus summary. Increase
-`--timeout` for slow model calls if needed. Existing summaries remain untouched.
+missing and are retried on the next run. Unusable OpenCode output
+(no `# title`, missing meeting metadata) is reported as an error instead of
+being saved as a bogus summary. Increase `--timeout` for slow model calls if
+needed. Existing summaries remain untouched.
 
 Both applications are **stateless**: every run inspects the file system only.
 
 - A transcript note is linked to its recording via the `source` field in its
   frontmatter, so recordings are skipped exactly as long as their note
   exists — deleting a note makes the next run recreate it.
-- A summary is generated for every transcript note that has no matching
-  summary note yet; if a run is interrupted, the next run simply catches up.
+- A summary is generated for every transcript note that no existing summary
+  names as its `source`; if a run is interrupted, the next run simply
+  catches up.
 - Existing files are never modified or deleted (details under
   [Read-only vault guarantee](#read-only-vault-guarantee)).
 
@@ -131,8 +156,13 @@ pre-setting the variable before calling `run.sh`):
 | `TRANSCRIBER_MODEL`    | whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `TRANSCRIBER_TZ`       | IANA time zone for timestamps (default `Europe/Berlin`)        |
 | `TRANSCRIBER_LANGUAGE` | optional forced language code (empty = auto-detect)            |
-| `SUMMARY_MODEL`        | opencode model for summaries (default `kit/kit.mistral-small-4-119b-a8b`) |
+| `TRANSCRIBER_ENGINE`   | transcription engine: `local` (default) or `kit`               |
+| `TRANSCRIBER_DIARIZATION` | `0` skips speaker diarization (default on)                  |
+| `SUMMARY_MODEL`        | opencode model for summaries (default `kit/alias.medium-local`) |
 | `SUMMARY_TIMEOUT`      | per-summary OpenCode timeout in seconds (default `900`)        |
+| `SUMMARY_AGENT`        | opencode agent id (default `transcriber-summary`; `0` = plain one-shot call without vault access) |
+| `SUMMARY_ZOTERO`       | `0` stops advertising the Zotero MCP tools to the agent        |
+| `TRANSCRIBER_STATUS_FILE` | monitoring status JSON path (default `/tmp/opencode/transcriber-status.json`) |
 | `OPENCODE_BIN`         | OpenCode executable (default `$HOME/.opencode/bin/opencode`)   |
 | `OPENCODE_WORKDIR`     | OpenCode scratch directory, outside the vault (default `/tmp/opencode`) |
 
@@ -141,49 +171,67 @@ itself, so it works even from non-login shells such as
 `wsl -d Ubuntu -- /mnt/d/val/note/transcriber/run.sh` launched from cmd.exe,
 Task Scheduler, cron or the Obsidian Shell Commands plugin.
 
-### Transcriber options
+## Transcription engines
 
-| Option         | Description                                          |
-| -------------- | ---------------------------------------------------- |
-| `--model`      | override `TRANSCRIBER_MODEL`                         |
-| `--language`   | override `TRANSCRIBER_LANGUAGE`                      |
-| `--tz`         | override `TRANSCRIBER_TZ`                            |
-| `--timestamps` | Prefix paragraphs with `[H:MM:SS]` position stamps   |
-| `--force`      | Re-transcribe recordings that already have a note    |
-| `--dry-run`    | Only list what would be transcribed                  |
-| `--quiet`      | Only print the final count line (used by run.sh)     |
-| `-v`, `--verbose` | Debug diagnostics and error tracebacks          |
+| Engine | How it works | Notes |
+| --- | --- | --- |
+| `local` (default) | faster-whisper runs on this machine's CPU | private, free; quality scales with `TRANSCRIBER_MODEL` |
+| `kit` | audio is uploaded to the KIT KI-Toolbox transcription API | faster for long files; requires the [API key](#kit-api-key-only-needed-for---engine-kit); the server picks the model, no diarization comes back |
 
-`small` is a good CPU trade-off; use `large-v3` for maximum quality on a
-longer session. If a short clip is mis-detected (e.g. German heard as
-English), force it with `TRANSCRIBER_LANGUAGE=de` or `--language de`.
+Either way the pipeline applies local [speaker diarization](#speaker-diarization)
+afterwards, so transcripts look the same from both engines. The engine used
+is recorded per note in the `speech_model` field (e.g. `local/small` or
+`kit/whisper-1`).
 
-### Summarizer options
+## Speaker diarization
 
-| Option      | Description                                       |
-| ----------- | ------------------------------------------------- |
-| `--limit N` | Only summarize the first N pending transcripts    |
-| `--dry-run` | Only list what would be summarized                |
-| `--quiet`   | Only print the final count line (used by run.sh)  |
-| `-v`, `--verbose` | Debug diagnostics, tool output, and tracebacks |
-| `--timeout SECONDS` | Override `SUMMARY_TIMEOUT`                  |
+Diarization identifies how many people spoke and labels their turns; it uses
+only freely downloadable components (no Hugging Face token, no gated
+models):
 
-The two Python applications can still be run independently with
-`uv run transcriber.py ...` or `uv run summarizer.py ...`, provided their
-environment variables are set. Using `run.sh --step ...` is the convenient
-way to run just one while retaining the shared configuration.
+1. silero VAD (bundled with faster-whisper) finds the speech regions,
+2. [resemblyzer](https://github.com/resemble-ai/resemblyzer) embeds each
+   speech window (pretrained weights download once from a GitHub release),
+3. average-linkage clustering with a 0.68 cosine-similarity threshold picks
+   the speakers,
+4. each transcript segment gets the speaker with the largest time overlap.
+
+Speaker changes start a new paragraph with a bold `**Speaker N:**` label, and
+the number of speakers is recorded as `participants` in the frontmatter (only
+when diarization actually succeeded — it fails gracefully to unlabeled
+transcript otherwise). Skip it for a run with `--no-diarization` or
+`TRANSCRIBER_DIARIZATION=0`.
+
+### Quality upgrades
+
+If you want better diarization than the token-free default, these are the
+known options (also listed in `diarize.QUALITY_UPGRADES`):
+
+- **pyannote/speaker-diarization-3.1** — state-of-the-art end-to-end
+  pipeline; needs a free Hugging Face account, an access token, and
+  accepting the model's user conditions (it is a gated model), which is why
+  it is not the default here.
+- **NVIDIA NeMo** — MSDD / Sortformer diarization recipes; very accurate but
+  a heavyweight GPU stack with models hosted on Hugging Face / NGC.
+- **3D-Speaker** — Alibaba's toolkit (ERes2NetV2 embeddings + clustering);
+  freely downloadable weights on ModelScope/GitHub, no token needed.
+- **whisperX** — wraps Whisper with word-level alignment plus pyannote
+  diarization in one CLI; convenient, but the diarization part still
+  requires the pyannote Hugging Face token.
 
 ## Transcript notes
 
 For every audio file in the source folders that does not yet have a
-transcript note, the transcriber writes
-`Transcript from YYYY-MM-DD HH:mm + H:MM:SS.md`, where the timestamp comes
-from the recording's embedded metadata (`creation_time`, converted to local
-time) and the duration from the file itself. If a file has no usable
-metadata, the note is titled `Transcript transcribed on YYYY-MM-DD HH:mm +
-H:MM:SS` using the time of transcription. Because `:` is not allowed in file
-names, it is replaced with `.` in file names but kept in the note title.
-Two recordings with identical titles get numbered suffixes (`... 2.md`).
+transcript note, the transcriber writes a note named
+`Transcript from YYYY-MM-DD HHMM + HHMMSS.md`. The embedded media
+`creation_time` is the moment the recording **ended**; the start time is
+computed as end minus duration and is what titles and frontmatter use. Readable
+times everywhere are 24-hour `HH:MM` (or `H:MM:SS` for durations); file names
+cannot contain `:` and use compact `HHMM`/`HHMMSS` numbers without separators
+instead. If a file has no usable metadata, the note is titled
+`Transcript transcribed on YYYY-MM-DD HHMM + HHMMSS` using the time of
+transcription. Two recordings with identical names get numbered suffixes
+(`... 2.md`).
 
 Note structure:
 
@@ -193,15 +241,19 @@ type: recording/transcript
 source: "StreamTap_20261026_204811.mp3"
 recorder: "StreamTap"
 recorded: 2026-10-26 20:48
+start_time: 20:47
+end_time: 20:48
+participants: 2
 duration: "00:00:55"
 transcribed: 2026-10-26 20:51
-model: small
+transcriber_version: v0.3
+speech_model: "local/small"
 language: en
 tags: transcripts/full
 ---
 
-# Transcript from 2026-10-26 20:48 + 00:00:55
-Recorded on [[2026-10-26]] at 20:48.
+# Transcript from 2026-10-26 20:47 + 00:00:55
+Recorded on [[2026-10-26]] from 20:47 to 20:48 (00:00:55).
 
 <transcript text>
 ```
@@ -210,64 +262,113 @@ Recorded on [[2026-10-26]] at 20:48.
   stateless skip logic works).
 - `recorder` names the app the file came from (e.g. Windows Sound Recorder,
   StreamTap) based on which source folder it was found in.
-- `Recorded on [[YYYY-MM-DD]]` under the heading links to the daily note.
-- Pauses longer than 2 seconds start a new paragraph.
+- `recorded` keeps `YYYY-MM-DD HH:MM` (Obsidian renders it as a date); the
+  separate `start_time`/`end_time` fields give just the `HH:MM` clock times.
+- `participants` is written only when diarization identified speakers.
+- `transcriber_version` records the transcriber version that produced the
+  note: the git tag of the current commit when one exists (preferred form
+  `v0.3`), otherwise the short commit hash.
+- `speech_model` names the engine and model actually used.
+- Pauses longer than 2 seconds and speaker changes start a new paragraph.
 - Tag: `transcripts/full`.
 
-## Summary notes
+## Summary notes (AI-generated)
 
 `summarizer.py` scans the transcripts folder for `Transcript from ...` notes
-that have no matching `Summary from ...` note and generates one for each.
-The transcript — together with the list of all vault page names as context —
-is sent to the AI model configured in `SUMMARY_MODEL` (by default
-`kit/kit.mistral-small-4-119b-a8b`, the self-hosted Mistral Small 4 from the
-KIT KI-Toolbox). This explicit model replaces the general OpenCode preset
-for more responsive summary generation; actual latency depends on transcript
-length and server load. Override it with `--summary-model MODEL` or the
-`SUMMARY_MODEL` environment variable. The prompt is supplied through stdin,
-not a command-line argument, so long transcripts and vault listings do not
-hit the operating system's argument-size limit.
+that no existing summary names as `source` and generates summaries for them.
+Instead of a plain one-shot model call, it runs the **`transcriber-summary`
+opencode agent** (`SUMMARY_AGENT`) with the vault as its working directory,
+so the agent can:
 
-The prompt suggests the following structure, adapting it to the content:
+- read vault pages for context and check how people/institutions/projects are
+  actually spelled before linking them,
+- consult Zotero through the [Zotero MCP server](#zotero) for literature
+  referenced in the meeting,
+- search/fetch the web sparingly and only for public facts (never transcript
+  content).
 
-1. a descriptive title,
-2. a `## Participants` markdown table, linking people with the vault's
-   `[[First Last, Institution]]` convention (e.g. `[[Jochen Illerhaus, IRS]]`)
-   when a matching vault page exists,
+The agent follows the vault's `AGENTS.md` rules and runs fully unattended —
+it never asks questions and never edits anything except its own summary
+notes. `run.py` creates (once, exclusively, never rewritten) the agent
+configuration at `<vault>/.opencode/agents/transcriber-summary.md` with a
+deny-all permission policy plus explicit allows: read/glob/grep everywhere,
+edits only under `transcriptions/*` and `agents/*`, webfetch, websearch and
+the `zotero_*` MCP tools. Everything else (shell, questions, other edits)
+is auto-rejected. Set `SUMMARY_AGENT=0` to fall back to a plain one-shot
+call without any vault access, or point `SUMMARY_AGENT` at a different agent
+id.
+
+The prompt asks for a short, precise summary in the transcript's language,
+adapting this outline to the content (sections are dropped when they do not
+apply, never padded with speculation):
+
+1. a descriptive `# title`,
+2. a `## Participants` markdown table — people are linked as
+   `[[First Last, Institution]]` (e.g. `[[Jochen Illerhaus, IRS]]`) only when
+   the vault supports the link; actual attendees are distinguished from people
+   who were merely mentioned,
 3. a short `## Summary` (at most 3-5 sentences),
-4. concise `## Details` bullet points, grouped by topic.
+4. concise `## Details` bullet points grouped by topic, tasks named with an
+   assignee only when the transcript says so,
+5. a mandatory, clearly labelled `## AI-Kommentar` / `## AI Comment` section
+   (in the summary's language) linking related notes, commenting on results
+   and naming open questions and next steps.
 
-These sections are optional, not a mandatory template. Trivial recordings
-may need only a title and a few sentences. The model must not invent
-participants or task assignees, and should distinguish actual attendees
-from people who were merely discussed when that is known.
+The model must not invent participants, task assignees, citations or links;
+uncertainty is stated explicitly. Dates render as `[[YYYY-MM-DD]]`, and
+mermaid diagrams, inline SVG or MathJax may be used when they genuinely help.
+Plain-text mentions of vault pages are converted into `[[wiki links]]` as a
+safety net after generation. The prompt is supplied through stdin, so long
+transcripts never hit the argument-size limit.
 
-Dates and deadlines must be formatted as `[[YYYY-MM-DD]]`; mermaid diagrams
-are allowed when they genuinely help; the model reports the meeting
-language(s). As a safety net, plain-text mentions of vault person pages are
-converted into `[[wiki links]]` automatically after generation (code blocks
-and existing links are left alone).
+### Several meetings in one recording
 
-The result is written as `Summary from YYYY-MM-DD HH:mm + H:MM:SS.md` with:
+A recording that contains several clearly distinct meetings (a change of
+location, participants or topics — not a mere pause) produces **one summary
+note per meeting**. The agent reports the parts separated by a
+`<<<NEW-MEETING>>>` marker, each starting with inferred `START:`/`END:`
+metadata lines; every part becomes its own note named
+`Summary from YYYY-MM-DD HHMM + HHMMSS.md` with its own `start_time`/`end_time`
+frontmatter. A single-meeting recording is the normal case and produces one
+summary named exactly like the transcript (`Summary from ...`). Parts are only
+split when the split is actually clear — never on silence gaps — and no part
+is ever called "Part 2": each looks like a standalone meeting summary.
+
+The result is written with frontmatter like:
 
 ```markdown
 ---
 type: recording/summary
-source: "Transcript from 2026-10-26 20.48 + 00.00.55.md"
+source: "Transcript from 2026-10-26 2047 + 000055.md"
 recorded: 2026-10-26
 up: "[[2026-10-26]]"
-prev: "[[Transcript from 2026-10-26 20.48 + 00.00.55]]"
+prev: "[[Transcript from 2026-10-26 2047 + 000055]]"
+start_time: 20:47
+end_time: 20:48
 languages: [en]
 tags: transcripts/summary
 generated: 2026-10-26 20:51
-model: kit/kit.mistral-small-4-119b-a8b
+model: kit/alias.medium-local
+transcriber_version: v0.3
 ---
 ```
 
-- `up` links to the daily note of the recording.
-- `prev` links back to the transcript note (clickable in Obsidian).
-- `languages` lists the languages spoken in the meeting (reported by the
-  model, with the transcriber's detected language as fallback).
+- `up` links to the daily note of the recording; `prev` links back to the
+  transcript note.
+- `languages` lists the languages spoken (reported by the model, with the
+  transcriber's detected language as fallback).
+- `model` is the AI model that wrote the summary; `transcriber_version`
+  records the transcriber version (the summary intentionally has no
+  `speech_model` field — the transcript has it).
+
+### The `Summaries.base` table of contents
+
+`run.py` also creates `<vault>/transcriptions/Summaries.base` once: a Bases
+description filtering `type == "recording/summary"` as a table (recorded,
+start/end times, duration, participants, languages) sorted by date. A Bases
+file contains only instructions for Obsidian, which builds the rows itself by
+scanning the folder — so the tool never rewrites it afterwards, and you can
+edit it freely.
 
 ## Read-only vault guarantee
 
@@ -278,8 +379,51 @@ Existing files are never modified or deleted by either application:
   nothing else is touched).
 - Summaries are created using exclusive file creation: even a note that
   appears during generation cannot be overwritten by a concurrent run.
+- The agent config and `Summaries.base` are created only when missing and
+  then left alone.
 
 Manual edits to any note are therefore safe between runs.
+
+## Monitoring
+
+(a) **Status file + command.** Every run merges progress into a small JSON
+status file (`status.py`; default `/tmp/opencode/transcriber-status.json`,
+override with `TRANSCRIBER_STATUS_FILE`). Writes are atomic and lock-protected
+so the concurrent transcriber and summarizer processes cannot corrupt it. It
+records the run state, and for each step how many files are done/total and
+which file is currently being processed.
+
+```sh
+./run.sh --status            # human-readable summary of the last run
+./run.sh --status --status-json   # the raw JSON
+```
+
+(b) **Tiny local website.** `./run.sh --monitor` (or `uv run monitor.py
+[--port N]`) serves the same data at `http://localhost:8765` — a small
+dependency-free HTML overview (auto-refreshing) plus the raw JSON at
+`/status.json`. Read-only, localhost only, and it works even before the
+first run.
+
+## Zotero
+
+The summarizing agent can consult a local Zotero library through a Zotero
+MCP server (the TypeScript implementation built in `~/gits/ZoteroMCP`),
+configured globally in `~/.config/opencode/opencode.json` (server name
+`zotero`, stdio launch of the built `dist/index.js`,
+`ZOTERO_BASE_URL=http://127.0.0.1:23119/api`, read-only until an API key is
+authorized via the `authorize` tool). Requirements and caveats:
+
+- Zotero must be running on Windows with the local API enabled
+  (*Settings → Advanced → Allow other applications…*). If it is not, the
+  agent simply continues without it.
+- **WSL networking:** Zotero binds to `127.0.0.1` on Windows, which WSL in
+  NAT mode cannot reach. Apply the one-time Windows fix: in `%UserProfile%\.wslconfig`
+  add `[wsl2]` + `networkingMode=mirrored`, then run `wsl --shutdown`. After
+  that `127.0.0.1:23119` works from WSL and no further configuration is
+  needed. (Alternative without a WSL restart: an admin
+  `netsh interface portproxy` rule plus a firewall rule, then update
+  `ZOTERO_BASE_URL` in the MCP config — but the host IP changes on reboot.)
+- Set `SUMMARY_ZOTERO=0` to keep the agent from using Zotero at all.
 
 ## Triggering it / keeping Obsidian in sync
 
@@ -341,11 +485,15 @@ Practical options for this workflow, roughly from least to most intrusive:
 | `run.sh`         | single entry point; all configuration lives here     |
 | `run.py`         | CLI, step selection, streaming output, optional log file |
 | `diagnostics.py` | shared logging and credential redaction              |
-| `transcriber.py` | recordings → transcript notes (Whisper)              |
-| `summarizer.py`  | transcript notes → AI summaries (opencode)           |
+| `transcriber.py` | recordings → transcript notes (local Whisper or KIT API) |
+| `engine_kit.py`  | KIT KI-Toolbox transcription API client (stdlib only) |
+| `diarize.py`     | speaker diarization (VAD + embeddings + clustering)  |
+| `summarizer.py`  | transcript notes → AI summaries via a restricted vault agent |
+| `status.py`      | shared monitoring status file (atomic, locked)       |
+| `monitor.py`     | tiny local website for the status                    |
 | `pyproject.toml` | uv project definition (dependencies)                 |
 | `uv.lock`        | locked dependency versions                           |
-| `tests/test_cli.py` | CLI regression tests with fixture notes and a fake OpenCode |
+| `tests/`         | unit and CLI regression tests                        |
 
 ## Tests
 
@@ -353,5 +501,6 @@ Practical options for this workflow, roughly from least to most intrusive:
 uv run python -m unittest discover -s tests -v
 ```
 
-Tests use temporary directories under `/tmp/opencode` and a fake model
-executable. They do not modify the real vault or call a real AI model.
+Tests use temporary directories under `/tmp/opencode` and a fake OpenCode
+executable. They do not modify the real vault, call a real AI model, touch
+the network or download models.
