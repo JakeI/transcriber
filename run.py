@@ -16,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -177,7 +178,41 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="print the last run's monitoring status and exit")
     parser.add_argument("--status-json", action="store_true",
                         help="with --status: print the raw status JSON")
+    parser.add_argument("--no-monitor", action="store_true",
+                        help="do not serve the monitoring website during the run")
+    parser.add_argument("--monitor-port", type=int, default=None,
+                        help="first port for the monitoring website "
+                             "(default TRANSCRIBER_MONITOR_PORT or 8765)")
     return parser.parse_args(argv)
+
+
+def start_monitor(preferred_port: int) -> tuple | None:
+    """Serve the monitoring website in a background thread.
+
+    Tries `preferred_port` and the next few ports if one is busy. Returns
+    (server, thread, port) or None when no port could be bound.
+    """
+    import monitor
+
+    monitor.Handler.status_path = str(status.status_file())
+    for port in range(preferred_port, preferred_port + 20):
+        try:
+            server = monitor.HTTPServer(("127.0.0.1", port), monitor.Handler)
+        except OSError:
+            continue
+        thread = threading.Thread(target=server.serve_forever, daemon=True,
+                                  name="monitor-http")
+        thread.start()
+        return server, thread, port
+    return None
+
+
+def stop_monitor(server: tuple | None) -> None:
+    if not server:
+        return
+    monitor_server, _thread, _port = server
+    monitor_server.shutdown()
+    monitor_server.server_close()
 
 
 def show_status(raw: bool = False) -> int:
@@ -196,6 +231,7 @@ def show_status(raw: bool = False) -> int:
           f"started: {run.get('started', '?')}, "
           f"finished: {run.get('finished', '-')}, "
           f"exit: {run.get('exit', '-')})")
+    any_failed = False
     for step in ("transcribe", "summarize"):
         info = data.get(step)
         if not isinstance(info, dict):
@@ -203,13 +239,19 @@ def show_status(raw: bool = False) -> int:
         total = f"/{info['total']}" if info.get("total") is not None else ""
         line = (f"{step}: {info.get('state', '?')} "
                 f"({info.get('done', 0)}{total} done")
+        if info.get("failed"):
+            line += f", {info['failed']} FAILED"
+            any_failed = True
         if info.get("current"):
             line += f", current: {info['current']}"
-        if info.get("failed"):
-            line += f", {info['failed']} failed"
-        if info.get("error"):
-            line += f", error: {info['error']}"
         print(line + ")")
+        for entry in info.get("errors", []):
+            any_failed = True
+            print(f"  ERROR {entry.get('item', '?')}: "
+                  f"{entry.get('error', '?')}")
+    if any_failed:
+        print("debug with: ./run.sh --verbose --step "
+              f"{run.get('step', 'all')} --log-file /tmp/opencode/transcriber-debug.log")
     return 0
 
 
@@ -296,8 +338,20 @@ def main(argv: list[str] | None = None) -> int:
                 options += ["--limit", str(args.limit)]
             steps.append(("summarizer", options))
 
+        monitor_server = None
         if not args.dry_run:
             status.run_started(args.step)
+            if not args.no_monitor:
+                preferred = (args.monitor_port
+                             or int(env.get("TRANSCRIBER_MONITOR_PORT", "8765")))
+                try:
+                    monitor_server = start_monitor(preferred)
+                except Exception as exc:  # monitoring must never stop the run
+                    emit(f"warning: monitor website not available: {exc}",
+                         error=True)
+                if monitor_server:
+                    emit(f"monitor: http://localhost:{monitor_server[2]} "
+                         "(open in a browser; stops when the run finishes)")
 
         exit_code = 0
         for name, options in steps:
@@ -340,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                 break
         if not args.dry_run:
             status.run_finished(exit_code)
+        stop_monitor(monitor_server)
         debug(f"Finished in {time.monotonic() - started:.1f}s")
     return exit_code
 

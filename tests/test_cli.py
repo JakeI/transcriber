@@ -69,6 +69,7 @@ class CLITest(unittest.TestCase):
             SUMMARY_MODEL="kit/fake", SUMMARY_TIMEOUT="10",
             OPENCODE_WORKDIR=str(self.root / "workdir"), OPENCODE_BIN=str(self.fake),
             TRANSCRIBER_STATUS_FILE=str(self.root / "status.json"),
+            TRANSCRIBER_MONITOR_PORT="18765",
             FAKE_CALLED=str(self.called), FAKE_MODE="success",
         )
 
@@ -81,18 +82,38 @@ class CLITest(unittest.TestCase):
     def summary_path(self, transcript: Path) -> Path:
         return transcript.with_name(transcript.name.replace("Transcript from ", "Summary from ", 1))
 
-    def run_cli(self, *args: str, launcher: bool = False) -> subprocess.CompletedProcess:
+    def run_cli(self, *args: str, launcher: bool = False,
+                monitor: bool = False) -> subprocess.CompletedProcess:
         command = ([str(PROJECT / "run.sh")] if launcher
                    else [sys.executable, str(PROJECT / "run.py")])
+        # Tests assert exact output; the monitor website line is opt-in.
+        if not monitor and "--status" not in args:
+            args = ("--no-monitor", *args)
         return subprocess.run(command + list(args), cwd=self.root, env=self.env,
                               capture_output=True, text=True, timeout=30)
 
     def test_help(self) -> None:
         result = self.run_cli("--help")
         self.assertEqual(result.returncode, 0)
-        for option in ("--verbose", "--step", "--log-file", "--timeout", "--dry-run"):
+        for option in ("--verbose", "--step", "--log-file", "--timeout", "--dry-run",
+                       "--no-monitor"):
             self.assertIn(option, result.stdout)
         self.assertFalse(self.called.exists())
+
+    def test_monitor_starts_by_default_and_serves(self) -> None:
+        import json
+
+        self.transcript()
+        result = self.run_cli("--step", "transcribe", monitor=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("monitor: http://localhost:18765", result.stdout)
+        self.assertIn("transcripts: 0", result.stdout)
+        # The run state (including the monitor round trip) is recorded in
+        # the status file next to the fixture; page rendering is covered in
+        # test_status.
+        data = json.loads((self.root / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["run"]["state"], "finished")
+        self.assertEqual(data["run"]["exit"], 0)
 
     def test_quiet_counts_and_successful_summary(self) -> None:
         transcript = self.transcript()

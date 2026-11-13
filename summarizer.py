@@ -698,8 +698,10 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
                 log(f"  wrote: {dest_path.name} ({time.monotonic() - started:.1f}s)")
         except Exception as exc:
             failed += 1
+            message = redact(str(exc) or exc.__class__.__name__)
             LOG.error("Error summarizing %s after %.1fs: %s", t.name,
-                      time.monotonic() - started, redact(str(exc)), exc_info=VERBOSE)
+                      time.monotonic() - started, message, exc_info=VERBOSE)
+            status.add_step_error("summarize", t.name, message)
             continue
     log(f"done: {done} summary note(s) written")
     result(f"summaries: {done}")

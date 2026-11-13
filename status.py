@@ -67,6 +67,16 @@ def read(path: Path | None = None) -> dict:
 
 def update(fields: dict, path: Path | None = None) -> dict:
     """Merge fields into the status file atomically. Returns the new status."""
+    return modify(lambda state: _merge(state, dict(fields, updated=_now())),
+                  path)
+
+
+def modify(change, path: Path | None = None) -> dict:
+    """Apply `change(state) -> state` to the status file atomically.
+
+    The whole read-modify-write runs under the lock, so appends to lists
+    (e.g. error entries) are race-free even with concurrent processes.
+    """
     import fcntl  # deferred: keeps the module importable on any platform
 
     target = Path(path) if path else status_file()
@@ -75,7 +85,7 @@ def update(fields: dict, path: Path | None = None) -> dict:
     with lock_path.open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            merged = _merge(read(target), dict(fields, updated=_now()))
+            merged = change(read(target))
             # Write next to the target so os.replace stays on one filesystem.
             handle = tempfile.NamedTemporaryFile(
                 "w", encoding="utf-8", dir=target.parent,
@@ -91,6 +101,23 @@ def update(fields: dict, path: Path | None = None) -> dict:
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
     return merged
+
+
+def add_step_error(step: str, item: str, message: str,
+                   path: Path | None = None) -> None:
+    """Record one failed item (file) on a step and keep the step running."""
+    entry = {"item": item, "error": message[:500]}
+
+    def change(state: dict) -> dict:
+        step_state = dict(state.get(step) or {})
+        errors = [e for e in step_state.get("errors", []) if isinstance(e, dict)]
+        errors.append(entry)
+        step_state.update(state="running", errors=errors)
+        state = dict(state)
+        state[step] = step_state
+        return state
+
+    modify(change, path)
 
 
 def step_started(step: str, extra: dict | None = None,
