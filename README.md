@@ -425,6 +425,14 @@ the run finishes — just open the URL in a browser while the script is
 running. It can also be served standalone, and the status is available on the
 command line.
 
+Before shutting down, the runner saves a terminal result with the end time,
+exit code and reason (success, failure, SIGINT/SIGTERM interruption, or a
+runner exception). Successful runs finish at **100%**; interrupted/failed runs
+retain their actual progress and mark unstarted steps as skipped. The final
+view is pushed to connected browsers before the monitor closes, so the page
+stays on that result without trying to reload a stopped server. A forced
+`SIGKILL`, power loss or abrupt WSL shutdown cannot reliably be finalized.
+
 (a) **Status file + command.** Every run merges progress into a small JSON
 status file (`status.py`; default `/tmp/transcrber-status.json`,
 override with `TRANSCRIBER_STATUS_FILE`). Writes are atomic and lock-protected
@@ -441,14 +449,19 @@ run).
 ./run.sh --status --status-json   # the raw JSON
 ```
 
-(b) **Live dashboard.** The same data at `http://localhost:8765`, refreshed
-every two seconds without reloading the page:
+(b) **Live dashboard.** The same data at `http://localhost:8765`, streamed
+every two seconds without reloading the page (the terminal update is pushed
+immediately). Expanded sections, including Run details and Recent files, stay
+open across updates and page reloads in the same browser tab; closing them is
+also remembered.
 
 - overall, per-step and current-file progress bars;
 - current phase (model loading, recognition, speech detection, speaker
   embeddings/clustering, summary-agent wait, note writing), elapsed time,
   estimated remaining time, engine/model, audio position, segment/window
   counts, speaker count, and summary-agent session/step/token information;
+- the summary model is always visible in the Summarize panel, not hidden in
+  the collapsible run details;
 - input files processed separately from notes written (one transcript may
   produce several meeting summaries), recent file results, and full recorded
   error messages / fatal subprocess diagnostics;

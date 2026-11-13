@@ -64,8 +64,9 @@ class StatusFileTest(unittest.TestCase):
         final = status.read(self.path)
         self.assertEqual(final["run"]["state"], "finished")
         self.assertEqual(final["run"]["exit"], 0)
-        # Step states survive the run level update.
-        self.assertEqual(final["transcribe"]["current"], "a.m4a")
+        self.assertIsNone(final["transcribe"]["current"])
+        self.assertEqual(final["transcribe"]["state"], "done")
+        self.assertEqual(final["run"]["progress_percent"], 100)
 
     def test_step_finished_failure(self) -> None:
         status.run_started("all", path=self.path)
@@ -147,6 +148,53 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(resources["process"]["rss_bytes"], 100)
         self.assertEqual(len(resources["history"]), 2)
 
+    def test_success_finalizes_stale_steps_and_freezes_elapsed(self) -> None:
+        with patch.dict(os.environ, {"TRANSCRIBER_STATUS_FILE": str(self.path)}):
+            status.run_started("all")
+            status.step_started("transcribe", {"total": 2})
+            status.item_started("transcribe", "synthetic.mp3")
+            status.item_progress("transcribe", "recognizing speech", progress=.4)
+            status.run_finished(0)
+            data = status.read()
+            self.assertEqual(data["run"]["reason"], "Completed successfully")
+            self.assertIsNotNone(data["run"]["finished_at"])
+            self.assertEqual(data["run"]["eta_seconds"], 0)
+            self.assertEqual(data["run"]["progress_percent"], 100)
+            for step in ("transcribe", "summarize"):
+                self.assertEqual(data[step]["state"], "done")
+                self.assertEqual(data[step]["progress_percent"], 100)
+                self.assertIsNone(data[step]["item"])
+            later = status.snapshot(data, now=data["run"]["finished_at"] + 1000)
+            self.assertEqual(later["run"]["elapsed_seconds"], data["run"]["elapsed_seconds"])
+            self.assertEqual(later["transcribe"]["elapsed_seconds"],
+                             data["transcribe"]["elapsed_seconds"])
+
+    def test_failure_records_reason_and_skips_unstarted_steps(self) -> None:
+        with patch.dict(os.environ, {"TRANSCRIBER_STATUS_FILE": str(self.path)}):
+            status.run_started("all")
+            status.step_started("transcribe", {"total": 1})
+            status.item_started("transcribe", "synthetic.mp3")
+            status.item_progress("transcribe", "recognizing speech", progress=.4)
+            status.run_finished(1, reason="Synthetic decoder crashed")
+            data = status.read()
+            self.assertEqual(data["run"]["reason"], "Synthetic decoder crashed")
+            self.assertEqual(data["run"]["state"], "failed")
+            self.assertEqual(data["transcribe"]["progress_percent"], 40)
+            self.assertEqual(data["transcribe"]["last_item"]["name"], "synthetic.mp3")
+            self.assertEqual(data["summarize"]["state"], "skipped")
+            self.assertEqual(data["run"]["eta_seconds"], 0)
+
+    def test_interruption_is_distinct_from_success(self) -> None:
+        for code, name in ((130, "SIGINT"), (143, "SIGTERM")):
+            with self.subTest(signal=name):
+                status.run_started("summarize", path=self.path)
+                status.step_started("summarize", path=self.path)
+                status.run_finished(code, path=self.path)
+                data = status.read(self.path)
+                self.assertEqual(data["run"]["state"], "interrupted")
+                self.assertEqual(data["summarize"]["state"], "interrupted")
+                self.assertIn(name, data["run"]["reason"])
+
 
 class ShowStatusTest(unittest.TestCase):
     def test_human_and_json_output(self) -> None:
@@ -216,7 +264,51 @@ class MonitorServerTest(unittest.TestCase):
         self.assertIn("&lt;script&gt;oops", text)
         self.assertNotIn("<script>oops", text)
         self.assertIn("&lt;file&gt;.mp3", text)
-        self.assertIn("setInterval(refresh, 2000)", text)
+        self.assertIn("new EventSource('/events')", text)
+        self.assertIn("detailsState", text)
+        self.assertIn('id="run-details"', text)
+
+    def test_final_result_and_summary_model_are_visible(self) -> None:
+        data = {"run": {"state": "finished", "exit": 0,
+                        "finished": "2026-11-13 15:00:00",
+                        "reason": "Completed successfully",
+                        "steps": ["summarize"], "summary_model": "kit/fixture-model"},
+                "summarize": {"state": "done", "total": 1, "done": 1}}
+        text = monitor.render_html(data, "status.json", stop_when_finished=True)
+        self.assertIn('data-final="true"', text)
+        self.assertIn("Completed successfully", text)
+        self.assertIn("Finished 2026-11-13 15:00:00", text)
+        self.assertIn('value="100.0" aria-label="Overall progress"', text)
+        self.assertIn('<p class="summary-model">Summary model: <code>kit/fixture-model</code>', text)
+
+    def test_live_stream_receives_terminal_result_before_shutdown(self) -> None:
+        import run
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            path = Path(temp) / "status.json"
+            with patch.dict(os.environ, {"TRANSCRIBER_STATUS_FILE": str(path)}):
+                status.run_started("all")
+                server = run.start_monitor(0)
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{server[2]}/events", timeout=5) as stream:
+                        def receive():
+                            while line := stream.readline():
+                                if line.startswith(b"data: "):
+                                    return json.loads(line[6:])
+                            self.fail("event stream ended without an update")
+                        self.assertFalse(receive()["final"])
+                        status.run_finished(0)
+                        # stop_monitor waits for the terminal event to be sent,
+                        # rather than closing between periodic refreshes.
+                        run.stop_monitor(server)
+                        server = None
+                        event = receive()
+                        self.assertTrue(event["final"])
+                        self.assertIn("Completed successfully", event["html"])
+                        self.assertIn('value="100.0" aria-label="Overall progress"', event["html"])
+                finally:
+                    if server:
+                        run.stop_monitor(server)
 
     def test_serves_html_and_json(self) -> None:
         with tempfile.TemporaryDirectory(prefix="status-test-",

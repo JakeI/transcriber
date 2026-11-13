@@ -147,10 +147,32 @@ def step_progress(step: str, *, current: str | None, done: int,
 
 
 def step_finished(step: str, *, ok: bool, extra: dict | None = None,
-                  path: Path | None = None) -> None:
-    update({step: {"state": "done" if ok else "failed",
-                   "current": None, "item": None, "finished": _now(),
-                   "finished_at": time.time(), **(extra or {})}}, path=path)
+                   path: Path | None = None) -> None:
+    def change(state):
+        info = state.setdefault(step, {})
+        info.update(extra or {})
+        _finish_step(info, "done" if ok else "failed", time.time(),
+                     info.get("error") or ("Completed successfully" if ok else "Step failed"))
+        return state
+    modify(change, path)
+
+
+def _finish_step(info: dict, state: str, ended_at: float, reason: str) -> None:
+    """Close live activity without losing the file/phase where a run stopped."""
+    item = info.get("item")
+    if item:
+        info["last_item"] = dict(
+            item, state=state, finished_at=ended_at,
+            elapsed_seconds=max(0, ended_at - item["started_at"]),
+            phase_elapsed_seconds=max(0, ended_at - item["phase_started_at"]),
+        )
+        if state == "done":
+            info["last_item"].update(progress=1, progress_percent=100, eta_seconds=0)
+    if state != "done":
+        info["progress_at_finish"] = info.get("progress_percent")
+    info.update(state=state, current=None, item=None, phase=state,
+                finished=dt.datetime.fromtimestamp(ended_at).strftime("%Y-%m-%d %H:%M:%S"),
+                finished_at=ended_at, reason=redact(reason))
 
 
 def run_started(step: str, total: dict | None = None,
@@ -175,10 +197,38 @@ def run_started(step: str, total: dict | None = None,
     modify(lambda old: dict(fields, timing=old.get("timing", {})), path)
 
 
-def run_finished(exit_code: int, path: Path | None = None) -> None:
-    update({"run": {"state": "finished" if exit_code == 0 else "failed",
-                     "finished": _now(), "finished_at": time.time(),
-                     "exit": exit_code}}, path=path)
+def run_finished(exit_code: int, path: Path | None = None, *,
+                 reason: str | None = None) -> None:
+    """Persist one terminal result, including steps that never got to finish."""
+    def change(data):
+        run = data.setdefault("run", {})
+        interrupted = exit_code in (130, 143)
+        state = "finished" if exit_code == 0 else "interrupted" if interrupted else "failed"
+        message = reason or (
+            "Completed successfully" if exit_code == 0 else
+            f"Interrupted by {'SIGINT' if exit_code == 130 else 'SIGTERM'}" if interrupted else
+            run.get("error") or f"Run failed (exit code {exit_code})")
+        ended_at = time.time()
+        run.update(state=state, reason=redact(message), finished=_now(),
+                   finished_at=ended_at, exit=exit_code,
+                   last_child_pid=run.get("child_pid"), child_pid=None)
+        if exit_code == 0:
+            run["error"] = None
+        for step in run.get("steps", ["transcribe", "summarize"]):
+            info = data.setdefault(step, {})
+            if exit_code == 0:
+                # The child exit status is authoritative even if it omitted
+                # its final progress update. Never leave success at 50%.
+                if info.get("state") != "done":
+                    _finish_step(info, "done", ended_at, "Completed successfully")
+            elif info.get("state") in (None, "pending"):
+                _finish_step(info, "skipped", ended_at, "Not started: " + message)
+            elif info.get("state") == "running" or (
+                    interrupted and step == run.get("step") and info.get("state") == "failed"):
+                _finish_step(info, "interrupted" if interrupted else "failed",
+                             ended_at, message)
+        return data
+    modify(change, path)
 
 
 def item_started(step: str, name: str, *, weight: float = 1,
@@ -256,6 +306,8 @@ def snapshot(data: dict, now: float | None = None) -> dict:
     data = json.loads(json.dumps(data))
     now = time.time() if now is None else now
     run = data.get("run", {})
+    terminal = run.get("state") in ("finished", "failed", "interrupted")
+    stopped_at = run.get("finished_at") if terminal else None
     if run.get("started_at") is not None:
         run["elapsed_seconds"] = max(
             0, (run.get("finished_at") or now) - run["started_at"])
@@ -273,9 +325,10 @@ def snapshot(data: dict, now: float | None = None) -> dict:
         eta = None
         basis = "checkpoints"
         if item:
-            elapsed = max(0, now - item["started_at"])
+            item_now = item.get("finished_at") or stopped_at or now
+            elapsed = max(0, item_now - item["started_at"])
             item["elapsed_seconds"] = elapsed
-            item["phase_elapsed_seconds"] = max(0, now - item["phase_started_at"])
+            item["phase_elapsed_seconds"] = max(0, item_now - item["phase_started_at"])
             expected = item.get("expected_seconds")
             if expected and item.get("phase_progress") is None:
                 fraction = max(fraction, min(.95, elapsed / expected))
@@ -292,6 +345,8 @@ def snapshot(data: dict, now: float | None = None) -> dict:
         if info.get("state") == "done":
             progress = 1.0
             eta = 0
+        elif info.get("state") == "skipped":
+            progress = 0.0
         elif total is None:
             progress = None
         elif not total:
@@ -303,6 +358,8 @@ def snapshot(data: dict, now: float | None = None) -> dict:
             progress = min(1, (completed + fraction) / total)
         if info.get("finished_at") is not None:
             eta = 0
+            if info.get("state") != "done" and info.get("progress_at_finish") is not None:
+                progress = info["progress_at_finish"] / 100
         # Estimate remaining queue work from observed processing rate.
         if item and eta is not None and weight:
             spent_weight = info.get("completed_weight", 0) + item["weight"]
@@ -316,6 +373,10 @@ def snapshot(data: dict, now: float | None = None) -> dict:
     run["progress_percent"] = (round(sum(p or 0 for p in fractions)
                                      / len(fractions) * 100, 1) if fractions else None)
     run["eta_seconds"] = (sum(etas) if etas and all(e is not None for e in etas) else None)
+    if terminal:
+        run["eta_seconds"] = 0
+    if run.get("state") == "finished" and run.get("exit") == 0:
+        run["progress_percent"] = 100
     return data
 
 

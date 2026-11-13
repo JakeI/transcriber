@@ -14,6 +14,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -147,6 +148,7 @@ def start_monitor(preferred_port: int) -> tuple | None:
             server = monitor.HTTPServer(("127.0.0.1", port), handler)
         except OSError:
             continue
+        server.stop_when_finished = True
         thread = threading.Thread(target=server.serve_forever, daemon=True,
                                   name="monitor-http")
         thread.start()
@@ -158,9 +160,54 @@ def stop_monitor(server: tuple | None) -> None:
     if not server:
         return
     monitor_server, thread, _port = server
+    monitor_server.publish_final()
     monitor_server.shutdown()
     monitor_server.server_close()
     thread.join(timeout=5)
+
+
+class RunInterrupted(Exception):
+    def __init__(self, signum: int):
+        self.signum = signum
+        super().__init__(f"Interrupted by {signal.Signals(signum).name}")
+
+
+@contextlib.contextmanager
+def handle_interrupts():
+    """Turn catchable termination signals into a saved terminal result."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def interrupt(signum, _frame):
+        raise RunInterrupted(signum)
+
+    previous = {sig: signal.signal(sig, interrupt)
+                for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def terminate_worker(process) -> None:
+    if process is None or process.poll() is not None:
+        return
+    # Workers have their own process group: terminate only this run's child
+    # processes, not unrelated jobs or the shared OpenCode service.
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
 
 
 def show_status(raw: bool = False) -> int:
@@ -179,6 +226,10 @@ def show_status(raw: bool = False) -> int:
           f"started: {run.get('started', '?')}, "
           f"finished: {run.get('finished', '-')}, "
           f"exit: {run.get('exit', '-')})")
+    if run.get("reason"):
+        print(f"result: {run['reason']}")
+    if run.get("summary_model"):
+        print(f"summary model: {run['summary_model']}")
     from monitor import duration, memory, percent
     print(f"progress: {percent(run.get('progress_percent'))}; "
           f"elapsed: {duration(run.get('elapsed_seconds'))}; "
@@ -284,14 +335,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.log_file:
             debug(f"Log file (append): {args.log_file}")
 
-        if not args.dry_run:
-            try:
-                for created in ensure_vault_files(env):
-                    debug(f"Created vault helper file: {created}")
-            except OSError as exc:
-                emit(f"warning: could not create vault helper files: {exc}",
-                     error=True)
-
         steps: list[tuple[str, list[str]]] = []
         mode = ["--verbose"] if args.verbose else ["--quiet"]
         common = mode + (["--dry-run"] if args.dry_run else [])
@@ -312,91 +355,111 @@ def main(argv: list[str] | None = None) -> int:
                 options += ["--limit", str(args.limit)]
             steps.append(("summarizer", options))
 
-        monitor_server = None
+        monitor_server = tracker = process = None
+        exit_code = 1
+        reason = "Runner stopped unexpectedly"
         if not args.dry_run:
             status.run_started(args.step)
-            from telemetry import RuntimeTracker
-            tracker = RuntimeTracker().start()
-            cleanup.callback(tracker.close)
-            status.update({"run": {
-                "engine": args.engine or env.get("TRANSCRIBER_ENGINE", "local"),
-                "transcription_model": args.model or env.get("TRANSCRIBER_MODEL"),
-                "summary_model": env.get("SUMMARY_MODEL"),
-                "log_file": str(args.log_file) if args.log_file else None,
-            }})
-            if not args.no_monitor:
+        cleanup.enter_context(handle_interrupts())
+        try:
+            if not args.dry_run:
+                status.update({"run": {
+                    "engine": args.engine or env.get("TRANSCRIBER_ENGINE", "local"),
+                    "transcription_model": args.model or env.get("TRANSCRIBER_MODEL"),
+                    "summary_model": env.get("SUMMARY_MODEL"),
+                    "log_file": str(args.log_file) if args.log_file else None,
+                }})
+                from telemetry import RuntimeTracker
+                tracker = RuntimeTracker().start()
                 try:
-                    preferred = (args.monitor_port if args.monitor_port is not None
-                                 else int(env.get("TRANSCRIBER_MONITOR_PORT", "8765")))
-                    monitor_server = start_monitor(preferred)
-                except Exception as exc:  # monitoring must never stop the run
-                    emit(f"warning: monitor website not available: {exc}",
-                         error=True)
-                if monitor_server:
-                    emit(f"http://localhost:{monitor_server[2]}")
-                    status.update({"run": {"monitor_url": f"http://localhost:{monitor_server[2]}"}})
-                    cleanup.callback(stop_monitor, monitor_server)
-                else:
-                    emit("warning: no free port for monitor website", error=True)
-
-        exit_code = 0
-        for name, options in steps:
-            command = [sys.executable, "-u", str(project / f"{name}.py"), *options]
-            step_started = time.monotonic()
-            debug(f"Starting {name}: {shlex.join(command)}")
-            process = None
-            recent_output = []
-            step = "summarize" if name == "summarizer" else "transcribe"
-            try:
-                process = subprocess.Popen(
-                    command, cwd=project, env=env, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                    errors="replace", bufsize=1,
-                )
-                if not args.dry_run:
-                    status.update({"run": {"step": step, "child_pid": process.pid}})
-                assert process.stdout is not None
-                with process.stdout:
-                    for line in process.stdout:
-                        emit(line.rstrip("\n"))
-                        recent_output = (recent_output + [redact(line.rstrip("\n"))])[-30:]
-                code = process.wait()
-            except (KeyboardInterrupt, OSError) as exc:
-                if process is not None and process.poll() is None:
-                    process.terminate()
+                    for created in ensure_vault_files(env):
+                        debug(f"Created vault helper file: {created}")
+                except OSError as exc:
+                    emit(f"warning: could not create vault helper files: {exc}", error=True)
+                if not args.no_monitor:
                     try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                if args.verbose and not isinstance(exc, KeyboardInterrupt):
-                    emit(traceback.format_exc(), error=True)
-                emit(f"error: {name} {'interrupted' if isinstance(exc, KeyboardInterrupt) else str(exc)}",
-                     error=True)
-                exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
-                if not args.dry_run:
-                    message = "interrupted" if isinstance(exc, KeyboardInterrupt) else redact(str(exc))
-                    status.add_step_error(step, name, message)
-                    status.step_finished(step, ok=False, extra={"error": message})
-                break
-            debug(f"{name} exited {code} after {time.monotonic() - step_started:.1f}s")
-            if code:
-                emit(f"error: {name} failed (exit {code}). "
-                     f"Debug with: ./run.sh --verbose --step "
-                     f"{'summarize' if name == 'summarizer' else 'transcribe'}",
-                     error=True)
-                exit_code = code if code > 0 else 128 - code
-                if not args.dry_run:
-                    info = status.read().get(step, {})
-                    if info.get("state") != "failed":
-                        status.step_finished(step, ok=False, extra={
-                            "error": f"{name} exited with code {code}",
-                            "output_tail": recent_output,
-                        })
-                    status.update({"run": {"error": f"{name} exited with code {code}"}})
-                break
-        if not args.dry_run:
-            status.run_finished(exit_code)
+                        preferred = (args.monitor_port if args.monitor_port is not None
+                                     else int(env.get("TRANSCRIBER_MONITOR_PORT", "8765")))
+                        monitor_server = start_monitor(preferred)
+                    except Exception as exc:  # monitoring must never stop the run
+                        emit(f"warning: monitor website not available: {exc}", error=True)
+                    if monitor_server:
+                        url = f"http://localhost:{monitor_server[2]}"
+                        emit(url)
+                        status.update({"run": {"monitor_url": url}})
+                    else:
+                        emit("warning: no free port for monitor website", error=True)
+
+            exit_code = 0
+            reason = "Completed successfully"
+            for name, options in steps:
+                command = [sys.executable, "-u", str(project / f"{name}.py"), *options]
+                step_started = time.monotonic()
+                debug(f"Starting {name}: {shlex.join(command)}")
+                process = None
+                recent_output = []
+                step = "summarize" if name == "summarizer" else "transcribe"
+                try:
+                    process = subprocess.Popen(
+                        command, cwd=project, env=env, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                        errors="replace", bufsize=1, start_new_session=True,
+                    )
+                    if not args.dry_run:
+                        status.update({"run": {"step": step, "child_pid": process.pid}})
+                    assert process.stdout is not None
+                    with process.stdout:
+                        for line in process.stdout:
+                            emit(line.rstrip("\n"))
+                            recent_output = (recent_output + [redact(line.rstrip("\n"))])[-30:]
+                    code = process.wait()
+                except OSError as exc:
+                    terminate_worker(process)
+                    reason = redact(str(exc))
+                    if args.verbose:
+                        emit(traceback.format_exc(), error=True)
+                    emit(f"error: {name}: {reason}", error=True)
+                    exit_code = 1
+                    if not args.dry_run:
+                        status.add_step_error(step, name, reason)
+                        status.step_finished(step, ok=False, extra={"error": reason})
+                    break
+                debug(f"{name} exited {code} after {time.monotonic() - step_started:.1f}s")
+                if code:
+                    exit_code = code if code > 0 else 128 - code
+                    reason = (f"{name} terminated by {signal.Signals(-code).name}" if code < 0
+                              else f"{name} failed (exit {code})")
+                    emit(f"error: {reason}. Debug with: ./run.sh --verbose --step {step}",
+                         error=True)
+                    if not args.dry_run:
+                        info = status.read().get(step, {})
+                        if info.get("state") != "failed":
+                            status.step_finished(step, ok=False, extra={
+                                "error": reason, "output_tail": recent_output,
+                            })
+                        status.update({"run": {"error": reason}})
+                    break
+        except (RunInterrupted, KeyboardInterrupt) as exc:
+            signum = exc.signum if isinstance(exc, RunInterrupted) else signal.SIGINT
+            exit_code = 128 + signum
+            reason = f"Interrupted by {signal.Signals(signum).name}"
+            terminate_worker(process)
+            emit(f"error: {reason}", error=True)
+        except Exception as exc:
+            exit_code = 1
+            reason = f"{type(exc).__name__}: {redact(str(exc))}"
+            terminate_worker(process)
+            if args.verbose:
+                emit(traceback.format_exc(), error=True)
+            emit(f"error: {reason}", error=True)
+        finally:
+            if not args.dry_run:
+                try:
+                    if tracker:
+                        tracker.close()
+                finally:
+                    status.run_finished(exit_code, reason=reason)
+                    stop_monitor(monitor_server)
         debug(f"Finished in {time.monotonic() - started:.1f}s")
     return exit_code
 

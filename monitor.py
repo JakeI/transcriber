@@ -7,8 +7,9 @@ import argparse
 import html
 import json
 import os
+import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import status
@@ -21,7 +22,7 @@ p{margin:8px 0}.muted,small,dt{color:var(--muted)}header,.row{display:flex;justi
 header{margin-bottom:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin:16px 0}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;min-width:0;margin-bottom:16px}
 .grid .card{margin:0}.metric{font-size:28px;font-weight:650}.badge{border:1px solid var(--line);padding:4px 10px;border-radius:20px;font-size:13px}
-.running{color:#1d4ed8}.failed,.error{color:#b91c1c}.done,.finished{color:#15803d}
+.running{color:#1d4ed8}.failed,.error{color:#b91c1c}.done,.finished{color:#15803d}.interrupted{color:#a16207}
 progress{width:100%;height:16px;accent-color:var(--accent);margin:10px 0 4px}
 .file{font-weight:600;overflow-wrap:anywhere}code,pre{font-size:13px;overflow-wrap:anywhere}pre{white-space:pre-wrap}
 .errors{border-color:#e9a3a3;background:#fff3f3}.errors pre{color:#8d1616;max-height:300px;overflow:auto}
@@ -36,19 +37,51 @@ td:first-child{overflow-wrap:anywhere}.scroll{overflow:auto}a{color:var(--accent
 """
 
 SCRIPT = """
-async function refresh() {
-  try {
-    const r = await fetch('/view', {cache:'no-store'});
-    if (!r.ok) throw new Error(r.status);
-    const view = await r.text();
-    document.getElementById('dashboard').innerHTML = view;
-    document.getElementById('connection').textContent = '';
-  } catch (_) {
-    document.getElementById('connection').textContent =
-      'Connection lost. The runner may have finished; last received status remains below. Use ./run.sh --status or start ./run.sh --monitor to view the final result.';
-  }
+const dashboard = document.getElementById('dashboard');
+const connection = document.getElementById('connection');
+let detailsState = new Map();
+try {
+  detailsState = new Map(JSON.parse(sessionStorage.getItem('transcriber-details') || '[]'));
+} catch (_) {} // live-update preservation still works if storage is unavailable
+function saveDetails() {
+  try { sessionStorage.setItem('transcriber-details', JSON.stringify([...detailsState])); }
+  catch (_) {}
 }
-setInterval(refresh, 2000);
+function restoreDetails() {
+  dashboard.querySelectorAll('details[id]').forEach(el => {
+    if (detailsState.has(el.id)) el.open = detailsState.get(el.id);
+  });
+}
+dashboard.addEventListener('toggle', event => {
+  if (event.target.tagName === 'DETAILS' && event.target.id) {
+    detailsState.set(event.target.id, event.target.open);
+    saveDetails();
+  }
+}, true);
+restoreDetails();
+function updateView(view) {
+  dashboard.querySelectorAll('details[id]').forEach(el => detailsState.set(el.id, el.open));
+  saveDetails();
+  dashboard.innerHTML = view;
+  restoreDetails();
+}
+if (dashboard.dataset.final !== 'true') {
+  const stream = new EventSource('/events');
+  stream.onmessage = event => {
+    const update = JSON.parse(event.data);
+    updateView(update.html);
+    connection.textContent = '';
+    if (update.final) {
+      dashboard.dataset.final = 'true';
+      stream.close(); // retain the final view; do not retry after shutdown
+    }
+  };
+  stream.onerror = () => {
+    if (dashboard.dataset.final !== 'true')
+      connection.textContent =
+        'Connection lost before a final result was received. Last received status remains below. Use ./run.sh --status or ./run.sh --monitor for the saved result.';
+  };
+}
 """
 
 
@@ -105,6 +138,11 @@ def render_view(data: dict) -> str:
         f'{esc(run.get("host", "Local pipeline"))} · {esc(run.get("step", "idle"))}'
         f'</p></div><span class="badge {esc(state)}">{esc(state)}</span></header>'
     ]
+    if state in ("finished", "failed", "interrupted"):
+        sections.append(
+            f'<section class="card outcome {esc(state)}" role="status">'
+            f'<strong>{esc(run.get("reason") or ("Completed successfully" if state == "finished" else state.title()))}</strong>'
+            f'<p>Finished {esc(run.get("finished"))} · Exit code {esc(run.get("exit"))}</p></section>')
     if state == "running" and data.get("heartbeat_at") and time.time() - data["heartbeat_at"] > 10:
         sections.append('<p class="error">No recent heartbeat — the run may have stopped unexpectedly.</p>')
     sections.append(
@@ -115,7 +153,7 @@ def render_view(data: dict) -> str:
         'summaries use transcript size. Estimates are not guarantees.</small></p>'
         + f'<p>Elapsed <strong>{duration(run.get("elapsed_seconds"))}</strong> · '
         f'remaining ≈ <strong>{duration(run.get("eta_seconds"))}</strong></p>'
-        '<details><summary>Run details</summary>'
+        '<details id="run-details"><summary>Run details</summary>'
         + details([("Started", run.get("started")), ("Finished", run.get("finished")),
                    ("Transcription", " / ".join(str(run.get(k) or "—") for k in ("engine", "transcription_model"))),
                    ("Summary model", run.get("summary_model")),
@@ -138,6 +176,11 @@ def render_view(data: dict) -> str:
             f' · {percent(info.get("progress_percent"))}</p>'
             f'<p class="muted">Elapsed {duration(info.get("elapsed_seconds"))} · '
             f'remaining ≈ {duration(info.get("eta_seconds"))}</p>')
+        if step == "summarize":
+            model = info.get("model") or run.get("summary_model") or (info.get("item") or {}).get("model")
+            sections.append(f'<p class="summary-model">Summary model: <code>{esc(model)}</code></p>')
+        if info.get("reason"):
+            sections.append(f'<p class="muted">{esc(info["reason"])}</p>')
         item = info.get("item") or {}
         if item:
             measured = item.get("phase_progress")
@@ -172,8 +215,12 @@ def render_view(data: dict) -> str:
             sections.append(f'<p class="file">{esc(info["current"])}</p>')
         elif info.get("phase") and info.get("state") == "running":
             sections.append(f'<p>{esc(info["phase"])}</p>')
+        if info.get("last_item"):
+            last = info["last_item"]
+            sections.append(f'<p>Last active file: <span class="file">{esc(last.get("name"))}</span>'
+                            f' · phase: {esc(last.get("phase"))}</p>')
         if info.get("items"):
-            sections.append('<details><summary>Recent files</summary><div class="scroll"><table>'
+            sections.append(f'<details id="{esc(step)}-files"><summary>Recent files</summary><div class="scroll"><table>'
                             '<tr><th>Input</th><th>State</th><th>Time</th><th>Notes</th></tr>')
             for entry in reversed(info["items"][-20:]):
                 sections.append(f'<tr><td>{esc(entry["name"])}</td><td>{esc(entry["state"])}</td>'
@@ -222,32 +269,77 @@ def render_view(data: dict) -> str:
         sections.append('<section class="card errors"><h2>Errors / diagnostics</h2>'
                         + "".join(errors)
                         + '<p>Debug: <code>./run.sh --verbose --log-file /tmp/opencode/transcriber-debug.log</code></p></section>')
-    sections.append(f'<footer>Updated {esc(data.get("updated"))} · refreshes every 2 s · '
+    updates = ("final result" if state in ("finished", "failed", "interrupted")
+               else "live updates every 2 s")
+    sections.append(f'<footer>Updated {esc(data.get("updated"))} · {updates} · '
                     '<a href="/status.json">status.json</a></footer>')
     return "".join(sections)
 
 
-def render_html(data: dict, path: str) -> str:
+def render_html(data: dict, path: str, *, stop_when_finished: bool = False) -> str:
+    final = stop_when_finished and data.get("run", {}).get("state") in ("finished", "failed", "interrupted")
     return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>Transcriber status</title><style>' + STYLE + '</style></head>'
-            '<body><main><div id="connection" role="status"></div><div id="dashboard">'
+            '<body><main><div id="connection" role="status"></div>'
+            f'<div id="dashboard" data-final="{str(final).lower()}">'
             + render_view(data) + '</div><footer>' + esc(path) + '</footer></main>'
             '<script>' + SCRIPT + '</script></body></html>')
+
+
+class HTTPServer(ThreadingHTTPServer):
+    """Wake live streams for the terminal update and drain them before closing."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.condition = threading.Condition()
+        self.clients = set()
+        self.pending_final = set()
+        self.revision = 0
+        self.closing = False
+        self.stop_when_finished = False
+        self.finalizing = False
+        self.delivered_final = False
+        self.last_page_at = None
+
+    def publish_final(self, timeout: float = 3) -> None:
+        with self.condition:
+            self.finalizing = True
+            self.pending_final = set(self.clients)
+            # Allow a just-opened page to finish connecting its event stream.
+            connecting = self.last_page_at is not None and time.monotonic() - self.last_page_at < 3
+            self.revision += 1
+            self.condition.notify_all()
+            self.condition.wait_for(
+                lambda: not self.pending_final and (not connecting or self.delivered_final),
+                timeout=timeout)
+
+    def shutdown(self) -> None:
+        with self.condition:
+            self.closing = True
+            self.condition.notify_all()
+        super().shutdown()
 
 
 class Handler(BaseHTTPRequestHandler):
     status_path: str = ""
 
     def do_GET(self) -> None:  # noqa: N802
-        data = status.snapshot(status.read(Path(self.status_path) if self.status_path else None))
         route = self.path.split("?", 1)[0]
+        if route == "/events":
+            self.stream_updates()
+            return
+        data = self.read_status()
         if route == "/status.json":
             body, content_type = json.dumps(data, indent=2, ensure_ascii=False), "application/json"
         elif route == "/view":
             body, content_type = render_view(data), "text/html; charset=utf-8"
         elif route in ("/", "/index.html"):
-            body, content_type = render_html(data, self.status_path), "text/html; charset=utf-8"
+            with self.server.condition:
+                self.server.last_page_at = time.monotonic()
+            body = render_html(data, self.status_path,
+                               stop_when_finished=self.server.stop_when_finished)
+            content_type = "text/html; charset=utf-8"
         elif route == "/favicon.ico":
             self.send_response(204)
             self.end_headers()
@@ -265,6 +357,49 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def read_status(self) -> dict:
+        return status.snapshot(status.read(Path(self.status_path) if self.status_path else None))
+
+    def stream_updates(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.connection.settimeout(3)
+        client = object()
+        server = self.server
+        with server.condition:
+            server.clients.add(client)
+            if server.finalizing:
+                server.pending_final.add(client)
+        try:
+            while True:
+                with server.condition:
+                    revision = server.revision
+                data = self.read_status()
+                final = server.stop_when_finished and data.get("run", {}).get("state") in (
+                    "finished", "failed", "interrupted")
+                payload = json.dumps({"html": render_view(data), "final": final},
+                                     ensure_ascii=False)
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                if final:
+                    with server.condition:
+                        server.delivered_final = True
+                if final or server.closing:
+                    break
+                with server.condition:
+                    server.condition.wait_for(
+                        lambda: server.revision != revision or server.closing,
+                        timeout=2)
+        except (OSError, TimeoutError):
+            pass  # tab closed, or a client stopped reading
+        finally:
+            with server.condition:
+                server.clients.discard(client)
+                server.pending_final.discard(client)
+                server.condition.notify_all()
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         pass

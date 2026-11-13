@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -158,7 +159,14 @@ class CLITest(unittest.TestCase):
             self.assertGreater(data["resources"]["process"]["rss_bytes"], 0)
             with urllib.request.urlopen(url, timeout=5) as response:
                 self.assertIn("<progress", response.read().decode())
-            stdout, stderr = process.communicate(timeout=20)
+            with urllib.request.urlopen(url + "/events", timeout=10) as stream:
+                stdout, stderr = process.communicate(timeout=20)
+                events = [json.loads(line[6:]) for line in stream
+                          if line.startswith(b"data: ")]
+            self.assertTrue(events[-1]["final"])
+            self.assertIn("Completed successfully", events[-1]["html"])
+            self.assertIn('value="100.0" aria-label="Overall progress"', events[-1]["html"])
+            self.assertIn("Summary model: <code>kit/fake</code>", events[-1]["html"])
             self.assertEqual(process.returncode, 0, stdout + stderr)
             data = json.loads((self.root / "status.json").read_text())
             self.assertEqual(data["run"]["progress_percent"], 100)
@@ -247,6 +255,57 @@ class CLITest(unittest.TestCase):
         self.assertIn("1 summary generation(s) failed", output)
         self.assertNotIn("PRIVATE_CREDENTIAL", output)
         self.assertFalse(self.summary_path(transcript).exists())
+        import json
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["state"], "failed")
+        self.assertEqual(data["run"]["reason"], "summarizer failed (exit 1)")
+        self.assertIsNotNone(data["run"]["finished_at"])
+
+    def test_sigterm_saves_when_and_why_run_stopped(self) -> None:
+        import json
+        import urllib.request
+        self.transcript()
+        self.env["FAKE_DELAY"] = "30"
+        process = subprocess.Popen(
+            [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
+             "--monitor-port", "0"], cwd=self.root, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            url = process.stdout.readline().strip()
+            self.assertRegex(url, r"^http://localhost:\d+$")
+            with urllib.request.urlopen(url + "/events", timeout=10) as stream:
+                process.send_signal(signal.SIGTERM)
+                stdout, stderr = process.communicate(timeout=15)
+                events = [json.loads(line[6:]) for line in stream
+                          if line.startswith(b"data: ")]
+            self.assertTrue(events[-1]["final"])
+            self.assertIn("Interrupted by SIGTERM", events[-1]["html"])
+            self.assertEqual(process.returncode, 143, stdout + stderr)
+            data = json.loads((self.root / "status.json").read_text())
+            self.assertEqual(data["run"]["state"], "interrupted")
+            self.assertEqual(data["run"]["reason"], "Interrupted by SIGTERM")
+            self.assertIsNotNone(data["run"]["finished_at"])
+            self.assertIsNone(data["run"]["child_pid"])
+            self.assertTrue(all(data[step]["state"] != "running" for step in data["run"]["steps"]))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_unexpected_runner_exception_still_finalizes_status(self) -> None:
+        import json
+        import run
+        with patch.dict(os.environ, self.env), \
+             patch("telemetry.RuntimeTracker", side_effect=RuntimeError("synthetic startup failure")), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            code = run.main(["--step", "summarize", "--no-monitor"])
+        self.assertEqual(code, 1)
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["state"], "failed")
+        self.assertEqual(data["run"]["reason"], "RuntimeError: synthetic startup failure")
+        self.assertIsNotNone(data["run"]["finished_at"])
+        self.assertEqual(data["summarize"]["state"], "skipped")
 
     def test_invalid_or_empty_output_is_not_written_as_summary(self) -> None:
         transcript = self.transcript()
