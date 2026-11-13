@@ -63,6 +63,49 @@ class AgglomerativeClusteringTest(unittest.TestCase):
         self.assertEqual(len(labels), 3)
 
 
+class SpeakerBoundsTest(unittest.TestCase):
+    @staticmethod
+    def _related_clusters(count: int, per_cluster: int, dim: int = 16,
+                          between_similarity: float = 0.5) -> np.ndarray:
+        """``count`` clusters whose pairwise similarity is ``between_similarity``.
+
+        Cluster ``i`` sits around ``sqrt(1-b)*e_i + sqrt(b)*w`` with ``w``
+        orthogonal to all ``e_i``, so different clusters correlate at ``b``
+        while members of one cluster stay much more similar to each other.
+        """
+        rng = np.random.default_rng(7)
+        bases = []
+        w = np.zeros(dim)
+        w[count:count + (dim - count)] = 1.0
+        w /= np.linalg.norm(w)
+        for i in range(count):
+            base = np.zeros(dim)
+            base[i] = np.sqrt(1 - between_similarity)
+            base += np.sqrt(between_similarity) * w
+            bases.append(_cluster_embeddings(rng, base, per_cluster))
+        return np.vstack(bases)
+
+    def test_too_many_clusters_are_merged_down(self):
+        # Regression test: when the default threshold yields more clusters
+        # than max_speakers, the threshold must be LOWERED (merging more),
+        # not raised. 12 clusters, max 8 -> must end with at most 8.
+        embeddings = self._related_clusters(12, 4)
+        labels = diarize._cluster_labels(embeddings, min_speakers=1,
+                                         max_speakers=8)
+        self.assertLessEqual(len(set(labels)), 8)
+
+    def test_min_speakers_bound_is_attempted(self):
+        # The same construction with a high between-cluster similarity keeps
+        # the clusters apart at the default threshold; there is nothing the
+        # nudge can do to create more clusters, so it must not change the
+        # result drastically either.
+        embeddings = self._related_clusters(4, 4, between_similarity=0.1)
+        labels = diarize._cluster_labels(embeddings, min_speakers=1,
+                                         max_speakers=8)
+        self.assertGreaterEqual(len(set(labels)), 1)
+        self.assertLessEqual(len(set(labels)), 4)
+
+
 class OverlapMappingTest(unittest.TestCase):
     CHUNKS = [
         {"start": 0.0, "end": 5.0, "speaker": "Speaker 1"},

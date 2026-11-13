@@ -291,7 +291,11 @@ def _agglomerative_cluster(
 def _cluster_labels(
     embeddings: np.ndarray, min_speakers: int, max_speakers: int
 ) -> list[int]:
-    """Cluster embeddings, nudging the threshold to honour speaker bounds."""
+    """Cluster embeddings, nudging the threshold to honour speaker bounds.
+
+    A higher threshold fragments more (more clusters), a lower one merges
+    more (fewer clusters).
+    """
     min_speakers = max(1, int(min_speakers))
     max_speakers = max(min_speakers, int(max_speakers))
     threshold = SIMILARITY_THRESHOLD
@@ -300,11 +304,11 @@ def _cluster_labels(
     def count(lbs: list[int]) -> int:
         return len(set(lbs))
 
-    while count(labels) < min_speakers and threshold > _THRESHOLD_FLOOR:
-        threshold -= _THRESHOLD_STEP
-        labels = _agglomerative_cluster(embeddings, threshold)
-    while count(labels) > max_speakers and threshold < _THRESHOLD_CEILING:
+    while count(labels) < min_speakers and threshold < _THRESHOLD_CEILING:
         threshold += _THRESHOLD_STEP
+        labels = _agglomerative_cluster(embeddings, threshold)
+    while count(labels) > max_speakers and threshold > _THRESHOLD_FLOOR:
+        threshold -= _THRESHOLD_STEP
         labels = _agglomerative_cluster(embeddings, threshold)
     return labels
 
