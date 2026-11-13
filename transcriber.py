@@ -45,6 +45,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from diagnostics import configure, redact
+from recording_identity import fingerprint, sha256_file
 import status
 
 AUDIO_EXTENSIONS = {".m4a", ".wav", ".mp3", ".wma", ".flac", ".ogg", ".opus",
@@ -622,7 +623,10 @@ def build_note(title: str, body: str, src: Path, recorder: str,
                started: datetime | None, ended: datetime | None,
                transcribed_str: str, dur_str: str, version_str: str,
                speech_model: str, language: str | None,
-               participants: int | None = None) -> str:
+               participants: int | None = None,
+               recording_sha256: str | None = None,
+               recording_size_bytes: int | None = None,
+               recording_duration_seconds: float | None = None) -> str:
     day = started.strftime("%Y-%m-%d") if started else None
     lines = [
         "---",
@@ -637,6 +641,16 @@ def build_note(title: str, body: str, src: Path, recorder: str,
         lines.append(f"end_time: {format_time_of_day(ended)}")
     if participants is not None:
         lines.append(f"participants: {participants}")
+    if recording_sha256 is not None:
+        lines.append(f'recording_sha256: "{recording_sha256}"')
+    if recording_size_bytes is not None:
+        lines.append(f"recording_size_bytes: {recording_size_bytes}")
+    if recording_duration_seconds is not None:
+        lines.append(f"recording_duration_seconds: {recording_duration_seconds}")
+    if started is not None:
+        lines.append(f'recording_started_at: "{started.isoformat()}"')
+    if ended is not None:
+        lines.append(f'recording_ended_at: "{ended.isoformat()}"')
     lines += [
         f"duration: \"{dur_str}\"",
         f"transcribed: {transcribed_str}",
@@ -837,6 +851,9 @@ def main(argv: list[str] | None = None) -> int:
                 dest_path = free_variant(dest, sanitize_filename(stem), taken)
 
             LOG.debug("Transcript destination: %s", dest_path)
+            original = fingerprint(f.stat())
+            status.item_progress("transcribe", "hashing recording", progress=.01)
+            recording_hash = sha256_file(f)
             body, detected, speech_model, participants = transcribe(
                 f, model_name, language, args.timestamps, engine,
                 diarization=not args.no_diarization
@@ -844,6 +861,12 @@ def main(argv: list[str] | None = None) -> int:
                 duration=meta.duration,
                 progress=lambda phase, **fields: status.item_progress(
                     "transcribe", phase, **fields))
+            if not body.strip():
+                raise RuntimeError("No transcript text was produced; no note was written")
+            status.item_progress("transcribe", "verifying recording unchanged", progress=.985)
+            if (fingerprint(f.stat()) != original
+                    or sha256_file(f) != recording_hash):
+                raise RuntimeError("Recording changed during transcription; no note was written")
             status.item_progress("transcribe", "writing transcript", progress=.99,
                                  output=str(dest_path), speakers=participants)
             note = build_note(
@@ -859,6 +882,9 @@ def main(argv: list[str] | None = None) -> int:
                 speech_model=speech_model,
                 language=language or detected,
                 participants=participants,
+                recording_sha256=recording_hash,
+                recording_size_bytes=original[2],
+                recording_duration_seconds=meta.duration,
             )
 
             tmp = dest_path.with_suffix(".md.tmp")
