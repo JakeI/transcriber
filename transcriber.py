@@ -222,7 +222,17 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
     if creation:
         meta.ended_at = parse_creation_time(creation, tz)
 
-    # Fall back to the file modification time if there is no embedded date.
+    # StreamTap writes no tags, but its file names end with the moment the
+    # recording session was stopped (the mtime is always slightly later and
+    # therefore less exact): StreamTap_YYYYMMDD_HHMMSS[_partN].mp3.
+    if meta.ended_at is None:
+        streamtap_end = streamtap_end_time(path, tz)
+        if streamtap_end is not None:
+            LOG.debug("Using StreamTap file name end time for %s: %s",
+                      path.name, streamtap_end)
+            meta.ended_at = streamtap_end
+
+    # Fall back to the file modification time if there is no better source.
     if meta.ended_at is None:
         LOG.debug("No usable creation_time in %s; using file modification time", path.name)
         meta.ended_at = datetime.fromtimestamp(
@@ -262,6 +272,65 @@ def parse_creation_time(value: str, tz: ZoneInfo) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(tz)
+
+
+_STREAMTAP_RE = re.compile(
+    r"^StreamTap_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_part(\d+))?\.mp3$",
+    re.IGNORECASE,
+)
+
+
+def streamtap_end_time(path: Path, tz: ZoneInfo) -> datetime | None:
+    """End time of a StreamTap recording from its file name.
+
+    StreamTap names files `StreamTap_YYYYMMDD_HHMMSS.mp3` (or
+    `..._partN.mp3` for long sessions that were split across files), where
+    the stamp is the moment the recording session was stopped.  The stamp is
+    therefore the END time of the session; for split sessions each part ends
+    before the stamp by the total duration of the later parts, so the parts
+    tile the session back to back.
+    """
+    match = _STREAMTAP_RE.match(path.name)
+    if not match:
+        return None
+    year, month, day, hour, minute, second = (
+        int(match.group(i)) for i in range(1, 7))
+    try:
+        session_end = datetime(year, month, day, hour, minute, second,
+                               tzinfo=tz)
+    except ValueError:
+        LOG.warning("StreamTap file name has an invalid date: %s", path.name)
+        return None
+    part = int(match.group(7) or 1)
+    if part == 1:
+        return session_end
+    # A later part of a split session: subtract the durations of the parts
+    # recorded after this one (they tile the session back to back).
+    base = path.name[:path.name.lower().index("_part")]
+    later_parts = sorted(
+        p for p in path.parent.glob(f"{base}_part*.mp3")
+        if (m := _STREAMTAP_RE.match(p.name)) and int(m.group(7) or 1) > part
+    )
+    remaining = 0.0
+    for sibling in later_parts:
+        duration = _ffprobe_duration(sibling)
+        if duration is None:
+            return session_end  # cannot reconstruct; use the session end
+        remaining += duration
+    return session_end - timedelta(seconds=remaining)
+
+
+def _ffprobe_duration(path: Path) -> float | None:
+    """Duration of an audio file in seconds, or None if it cannot be read."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=True, timeout=30,
+        ).stdout
+        return float(out.strip())
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -312,28 +381,49 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
     Segments are dicts with `start`, `end`, `text` and an optional
     `speaker` label.  A new paragraph starts after a silence gap or when
     the speaker changes; speaker changes are marked with bold labels.
+
+    Time codes give the summarizer (and readers) orientation: with
+    `--timestamps` each paragraph starts with its `[H:MM:SS]` start time;
+    whenever diarization labelled the speakers, each speaker paragraph
+    starts with its `[H:MM:SS-H:MM:SS]` time range even without
+    `--timestamps`.
     """
     parts: list[str] = []
     buffer: list[str] = []
     last_end = 0.0
     last_speaker: str | None = None
+    paragraph: dict = {"start": None, "end": None, "speaker": None}
 
     def flush() -> None:
         if not buffer:
             return
         text = " ".join(part.strip() for part in buffer).strip()
         if text:
-            parts.append(text)
+            start = paragraph["start"]
+            end = paragraph["end"]
+            if timestamps and start is not None:
+                prefix = f"[{format_duration(start)}] "
+            elif paragraph["speaker"] and start is not None:
+                prefix = (f"[{format_duration(start)}-{format_duration(end)}] "
+                          if end is not None and end >= start else "")
+            else:
+                prefix = ""
+            parts.append(prefix + text)
         buffer.clear()
+        paragraph["start"] = paragraph["end"] = paragraph["speaker"] = None
 
     for count, seg in enumerate(segments, 1):
         speaker = seg.get("speaker")
         if buffer and (seg["start"] - last_end > PARAGRAPH_GAP
                        or (speaker and speaker != last_speaker)):
             flush()
-        stamp = f"[{format_duration(seg['start'])}] " if timestamps else ""
+        if paragraph["start"] is None:
+            paragraph["start"] = seg["start"]
+        paragraph["end"] = seg["end"]
+        if speaker:
+            paragraph["speaker"] = speaker
         label = f"**{speaker}:** " if speaker and speaker != last_speaker else ""
-        buffer.append(f"{stamp}{label}{seg['text']}")
+        buffer.append(f"{label}{seg['text']}")
         last_end = seg["end"]
         last_speaker = speaker
         LOG.debug("Segment %s: %.1fs-%.1fs (speaker=%s)",
@@ -370,9 +460,83 @@ def apply_diarization(path: str, segments: list[dict],
     return labeled, (count or None)
 
 
+def _split_sentences(text: str) -> list[str]:
+    """Split text at sentence enders (keeps the punctuation)."""
+    return [p for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p.strip()]
+
+
+def split_text_over_speech(audio_path: str | Path,
+                           segments: list[dict]) -> list[dict]:
+    """Distribute plain transcript text over locally detected speech regions.
+
+    The KIT endpoint returns the transcript as one plain-text blob without
+    timestamps. To still get paragraphs, time codes and speaker labels, the
+    text is spread over the speech regions found by the local VAD: each
+    region receives text proportional to its speech duration, with cuts
+    snapped to sentence boundaries. The resulting per-segment timing is
+    therefore approximate — it shows roughly when something was said, not
+    exactly.
+
+    Falls back to the input segments when speech detection is unavailable
+    (no VAD, unreadable audio) or there is no text to distribute.
+    """
+    text = " ".join(seg.get("text", "") for seg in segments).strip()
+    if not text:
+        return segments
+    try:
+        import diarize  # deferred: heavy imports stay out of unit tests
+
+        audio = diarize._load_audio(str(audio_path))
+        chunks = diarize._detect_speech(audio)
+    except Exception as exc:
+        LOG.debug("Speech region detection failed; keeping text as one "
+                  "segment: %s", exc)
+        return segments
+    weights = [end - start for start, end in chunks]
+    total_weight = sum(weights)
+    if not chunks or total_weight <= 0:
+        return segments
+
+    tokens = _split_sentences(text)
+    if len(tokens) < 2:
+        tokens = text.split()  # no punctuation at all: split by words
+    sizes = [len(t) for t in tokens]
+    total_size = sum(sizes) + len(tokens) - 1  # approximate with spaces
+
+    # Per-chunk character targets (cumulative shares, then differences).
+    cumulative = [total_size * sum(weights[:i + 1]) / total_weight
+                  for i in range(len(chunks))]
+    targets = [cumulative[0]] + [
+        cumulative[i] - cumulative[i - 1] for i in range(1, len(chunks))]
+
+    pieces: list[str] = []
+    idx = 0
+    for i, target in enumerate(targets):
+        piece: list[str] = []
+        used = 0
+        while idx < len(tokens):
+            cost = len(tokens[idx]) + (1 if piece else 0)
+            # The last chunk takes the remainder; earlier chunks must not
+            # exceed their target once they have any text at all.
+            if piece and i < len(chunks) - 1 and used + cost > target:
+                break
+            piece.append(tokens[idx])
+            used += cost
+            idx += 1
+        if piece:
+            pieces.append((" ".join(piece)).strip())
+    if not pieces:
+        return segments
+    return [
+        {"start": start, "end": end, "text": piece}
+        for (start, end), piece in zip(chunks, pieces)
+    ]
+
+
 def transcribe(path: Path, model_name: str, language: str | None,
                timestamps: bool, engine: str,
-               diarization: bool = True) -> tuple[str, str, str, int | None]:
+               diarization: bool = True,
+               duration: float | None = None) -> tuple[str, str, str, int | None]:
     """Transcribe an audio file.
 
     Returns (markdown text, detected language, speech model label,
@@ -382,11 +546,17 @@ def transcribe(path: Path, model_name: str, language: str | None,
         import engine_kit  # deferred: local engine stays independent
 
         LOG.debug("Transcribing via KIT toolbox API: %s", path)
-        kit = engine_kit.transcribe_kit(str(path), language=language)
+        kit = engine_kit.transcribe_kit(str(path), language=language,
+                                        duration=duration)
         segments = kit["segments"]
         detected = kit.get("language") or "unknown"
         log(f"  detected language: {detected}")
         label = f"kit/{kit.get('model') or 'unknown'}"
+        # The KIT endpoint returns plain text without timestamps. Split the
+        # text over the locally detected speech regions so paragraphs, time
+        # codes and diarization still work (approximate timing).
+        if len(segments) <= 1:
+            segments = split_text_over_speech(str(path), segments)
     else:
         from faster_whisper import WhisperModel  # deferred: slow import
 
@@ -581,6 +751,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if not pending:
+        status.step_started("transcribe", {"total": 0})
+        status.step_finished("transcribe", ok=True, extra={"total": 0})
         result("transcripts: 0")
         return 0
 
@@ -593,13 +765,14 @@ def main(argv: list[str] | None = None) -> int:
     taken = set(notes)
     version_str = version()
     transcribed = 0
+    failed = 0
     status.step_started("transcribe", {"total": len(pending)})
-    try:
-        for f, app in pending:
-            status.step_progress("transcribe", current=f.name, done=transcribed,
-                                 total=len(pending))
-            started = time.monotonic()
-            log(f"transcribing: {f.name} ({app})")
+    for f, app in pending:
+        status.step_progress("transcribe", current=f.name, done=transcribed,
+                             total=len(pending))
+        started = time.monotonic()
+        log(f"transcribing: {f.name} ({app})")
+        try:
             meta = probe_metadata(f, tz)
             if meta.duration is None:
                 LOG.warning("No duration detected for %s, using 0", f.name)
@@ -619,7 +792,8 @@ def main(argv: list[str] | None = None) -> int:
             body, detected, speech_model, participants = transcribe(
                 f, model_name, language, args.timestamps, engine,
                 diarization=not args.no_diarization
-                and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0")
+                and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0",
+                duration=meta.duration)
             note = build_note(
                 title=title,
                 body=body,
@@ -642,14 +816,29 @@ def main(argv: list[str] | None = None) -> int:
             notes[dest_path.name] = f.name
             transcribed += 1
             log(f"  wrote: {dest_path} ({time.monotonic() - started:.1f}s)")
-    except Exception as exc:
-        status.step_finished("transcribe", ok=False,
-                             extra={"error": redact(str(exc))[:300]})
-        raise
-    log(f"done: {transcribed} note(s) written")
+        except KeyboardInterrupt:
+            status.add_step_error("transcribe", f.name, "interrupted")
+            raise
+        except Exception as exc:
+            # One broken recording must not stop the others; the failure is
+            # reported and recorded in the status for the monitoring tools.
+            failed += 1
+            message = redact(str(exc) or exc.__class__.__name__)
+            LOG.error("Error transcribing %s after %.1fs: %s", f.name,
+                      time.monotonic() - started, message, exc_info=VERBOSE)
+            log(f"  failed: {f.name} ({message})")
+            status.add_step_error("transcribe", f.name, message)
+            continue
+    status.step_finished("transcribe", ok=not failed,
+                         extra={"total": len(pending), "done": transcribed,
+                                "failed": failed})
+    log(f"done: {transcribed} note(s) written"
+        + (f", {failed} failed" if failed else ""))
     result(f"transcripts: {transcribed}")
-    status.step_finished("transcribe", ok=True, total=len(pending))
-    return 0
+    if failed:
+        err(f"{failed} transcription(s) failed; failed recordings are "
+            "retried on the next run")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

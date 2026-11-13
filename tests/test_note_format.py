@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -94,6 +95,70 @@ class TimestampsTest(unittest.TestCase):
         with patch.object(transcriber.subprocess, "run", fake):
             meta = transcriber.probe_metadata(Path("x.m4a"), tz)
         self.assertEqual(meta.started_at, meta.ended_at)
+
+
+class StreamTapFilenameTest(unittest.TestCase):
+    """StreamTap writes no tags; its file name ends with the session stop."""
+
+    def probe(self, outputs, name, tmp: Path) -> transcriber.Meta:
+        data = {
+            "format": {"duration": "2312.76", "tags": {}},
+            "streams": [],
+        }
+        all_outputs = [
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(data),
+                                        stderr="")
+        ] + list(outputs)
+        fake, _ = run_mocker(all_outputs)
+        tz = dt.timezone.utc
+        with patch.object(transcriber.subprocess, "run", fake):
+            return transcriber.probe_metadata(tmp / name, tz)
+
+    def test_single_file_end_comes_from_filename(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            meta = self.probe([], "StreamTap_20261112_143958.mp3", Path(temp))
+        self.assertEqual(meta.ended_at,
+                         dt.datetime(2026, 11, 12, 14, 39, 58,
+                                     tzinfo=dt.timezone.utc))
+        self.assertAlmostEqual(
+            (meta.ended_at - meta.started_at).total_seconds(), 2312.76, places=1)
+
+    def test_later_part_ends_before_session_stop(self) -> None:
+        # StreamTap_..._partN: the stamp is the session end; part 2 ends
+        # there, part 1 ends part-2-duration before it.
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            tmp = Path(temp)
+            (tmp / "StreamTap_20261109_153747_part1.mp3").write_bytes(b"x")
+            duration = subprocess.CompletedProcess([], 0, stdout="5660.0\n",
+                                                   stderr="")
+            meta = self.probe([duration],
+                              "StreamTap_20261109_153747_part2.mp3", tmp)
+        self.assertEqual(meta.ended_at,
+                         dt.datetime(2026, 11, 9, 15, 37, 47,
+                                     tzinfo=dt.timezone.utc))
+
+    def test_first_part_is_the_session_end(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            meta = self.probe([], "StreamTap_20261109_153747_part1.mp3",
+                              Path(temp))
+        self.assertEqual(meta.ended_at,
+                         dt.datetime(2026, 11, 9, 15, 37, 47,
+                                     tzinfo=dt.timezone.utc))
+
+    def test_other_filenames_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            tmp = Path(temp)
+            (tmp / "other.mp3").write_bytes(b"x")
+            data = {"format": {"duration": "10", "tags": {}}, "streams": []}
+            fake, _ = run_mocker([
+                subprocess.CompletedProcess([], 0, stdout=json.dumps(data),
+                                            stderr=""),
+            ])
+            tz = dt.timezone.utc
+            with patch.object(transcriber.subprocess, "run", fake):
+                meta = transcriber.probe_metadata(tmp / "other.mp3", tz)
+            # No filename stamp and no tags: the mtime fallback applies.
+            self.assertIsNotNone(meta.ended_at)
 
 
 class TitleAndStemTest(unittest.TestCase):

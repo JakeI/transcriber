@@ -61,13 +61,15 @@ other configuration is needed.
 ./run.sh --step summarize --verbose   # debug only summary generation
 ./run.sh --status           # show the last run's monitoring status
 ./run.sh --monitor          # serve the status as a tiny local website
+./run.sh --no-monitor       # run without the monitoring website
 ./run.sh --verbose --log-file /tmp/opencode/transcriber-debug.log
 TRANSCRIBER_MODEL=large-v3 ./run.sh   # higher transcription quality
 ```
 
-By default the output is minimal — one `transcripts: N` and one
-`summaries: N` line — so it can be shown directly in an Obsidian balloon
-notification (e.g. via the *Shell Commands* plugin). Warnings and errors are
+By default the output is one `monitor: http://localhost:8765` line plus one
+`transcripts: N` and one `summaries: N` line. The monitor website runs for
+the duration of the run — open the URL in a browser to watch the progress
+live; it stops automatically when the run finishes. Warnings and errors are
 still printed when they occur. Use `-v` / `--verbose` for debugging. Options
 can appear in any order. Output streams as work proceeds rather than being
 held until an entire step finishes.
@@ -89,6 +91,8 @@ held until an entire step finishes.
 | `--status` | Print the last run's monitoring status and exit |
 | `--status-json` | With `--status`: print the raw status JSON |
 | `--monitor` | Serve the monitoring status at `http://localhost:8765` |
+| `--no-monitor` | Do not serve the monitoring website during the run |
+| `--monitor-port N` | First port for the monitoring website (default `TRANSCRIBER_MONITOR_PORT` or 8765) |
 
 The runner also accepts the transcription options below (`--model`,
 `--engine`, `--no-diarization`, `--language`, `--tz`, `--timestamps`,
@@ -176,12 +180,22 @@ Task Scheduler, cron or the Obsidian Shell Commands plugin.
 | Engine | How it works | Notes |
 | --- | --- | --- |
 | `local` (default) | faster-whisper runs on this machine's CPU | private, free; quality scales with `TRANSCRIBER_MODEL` |
-| `kit` | audio is uploaded to the KIT KI-Toolbox transcription API | faster for long files; requires the [API key](#kit-api-key-only-needed-for---engine-kit); the server picks the model, no diarization comes back |
+| `kit` | audio is uploaded to the KIT KI-Toolbox transcription API | faster for long files; requires the [API key](#kit-api-key-only-needed-for---engine-kit); the server picks the model |
 
 Either way the pipeline applies local [speaker diarization](#speaker-diarization)
 afterwards, so transcripts look the same from both engines. The engine used
 is recorded per note in the `speech_model` field (e.g. `local/small` or
 `kit/whisper-1`).
+
+KIT timing caveat: the KI-Toolbox endpoint returns only the plain transcript
+text — no segments, timestamps or language (it also rejects WAV uploads; use
+MP3/M4A). The transcriber therefore reconstructs timing locally: the text is
+distributed over the speech regions found by the local VAD, proportional to
+each region's speech duration and snapped to sentence boundaries. Paragraphs
+and speaker labels work as usual, but the per-paragraph times are
+**approximate** — they show roughly where in the recording something was
+said, not exactly. The local engine should be preferred when exact times
+matter.
 
 ## Speaker diarization
 
@@ -197,9 +211,12 @@ models):
 4. each transcript segment gets the speaker with the largest time overlap.
 
 Speaker changes start a new paragraph with a bold `**Speaker N:**` label, and
-the number of speakers is recorded as `participants` in the frontmatter (only
-when diarization actually succeeded — it fails gracefully to unlabeled
-transcript otherwise). Skip it for a run with `--no-diarization` or
+each speaker paragraph is prefixed with its `[H:MM:SS-H:MM:SS]` time range so
+the summarizer (and readers) can see who spoke when — with `--timestamps`,
+plain `[H:MM:SS]` start stamps are used for all paragraphs instead. The number
+of speakers is recorded as `participants` in the frontmatter (only when
+diarization actually succeeded — it fails gracefully to unlabeled transcript
+otherwise). Skip it for a run with `--no-diarization` or
 `TRANSCRIBER_DIARIZATION=0`.
 
 ### Quality upgrades
@@ -232,6 +249,15 @@ instead. If a file has no usable metadata, the note is titled
 `Transcript transcribed on YYYY-MM-DD HHMM + HHMMSS` using the time of
 transcription. Two recordings with identical names get numbered suffixes
 (`... 2.md`).
+
+End-time sources, in order of preference:
+
+1. the embedded `creation_time` (Windows Sound Recorder m4a files have it),
+2. the **StreamTap file name stamp** (`StreamTap_YYYYMMDD_HHMMSS.mp3`) —
+   StreamTap writes no tags, and the stamp is the moment the recording
+   session was stopped; for split sessions (`..._partN.mp3`) each part's end
+   is reconstructed so the parts tile the session back to back,
+3. the file modification time (approximate; other recorders).
 
 Note structure:
 
@@ -386,23 +412,33 @@ Manual edits to any note are therefore safe between runs.
 
 ## Monitoring
 
+The monitoring website starts **automatically with every run** (the first
+output line is its URL, e.g. `monitor: http://localhost:8765`) and stops when
+the run finishes — just open the URL in a browser while the script is
+running. It can also be served standalone, and the status is available on the
+command line.
+
 (a) **Status file + command.** Every run merges progress into a small JSON
 status file (`status.py`; default `/tmp/opencode/transcriber-status.json`,
 override with `TRANSCRIBER_STATUS_FILE`). Writes are atomic and lock-protected
 so the concurrent transcriber and summarizer processes cannot corrupt it. It
-records the run state, and for each step how many files are done/total and
-which file is currently being processed.
+records the run state, and for each step how many files are done/total, which
+file is currently being processed, and — importantly — the **list of failed
+files with their error messages**. A single failed recording or transcript no
+longer aborts the whole step; it is reported, recorded in the status, and the
+remaining files are still processed (failed items are retried on the next
+run).
 
 ```sh
-./run.sh --status            # human-readable summary of the last run
+./run.sh --status            # human-readable summary, lists every failed file
 ./run.sh --status --status-json   # the raw JSON
 ```
 
-(b) **Tiny local website.** `./run.sh --monitor` (or `uv run monitor.py
-[--port N]`) serves the same data at `http://localhost:8765` — a small
-dependency-free HTML overview (auto-refreshing) plus the raw JSON at
-`/status.json`. Read-only, localhost only, and it works even before the
-first run.
+(b) **Tiny local website.** The same data at `http://localhost:8765` — a small
+dependency-free HTML overview (auto-refreshing) showing run/step progress and
+all errors in a red box, plus the raw JSON at `/status.json`. Read-only,
+localhost only, and it works even before the first run. Serve it standalone
+with `./run.sh --monitor [--port N]` or `uv run monitor.py [--port N]`.
 
 ## Zotero
 

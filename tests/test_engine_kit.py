@@ -178,7 +178,7 @@ class TranscribeRequestShapeTest(unittest.TestCase):
 
 
 class TranscribeResponseParsingTest(unittest.TestCase):
-    def _run(self, body):
+    def _run(self, body, **kwargs):
         def fake_urlopen(req, timeout=None):
             return _FakeResponse(body)
 
@@ -187,7 +187,7 @@ class TranscribeResponseParsingTest(unittest.TestCase):
                 engine_kit.urllib.request, "urlopen", side_effect=fake_urlopen
             ):
                 return engine_kit.transcribe_kit(
-                    wav_path, api_key=FAKE_KEY
+                    wav_path, api_key=FAKE_KEY, **kwargs
                 )
 
     def test_verbose_json_segments_sorted(self):
@@ -243,6 +243,14 @@ class TranscribeResponseParsingTest(unittest.TestCase):
     def test_empty_response_yields_no_segments(self):
         result = self._run(b'{"text": ""}')
         self.assertEqual(result["segments"], [])
+
+    def test_caller_duration_overrides_wav_probe(self):
+        # MP3 files cannot be probed locally; the caller passes the probed
+        # duration so the plain-text segment still covers the whole audio.
+        body = json.dumps({"text": "just text"}).encode()
+        result = self._run(body, duration=12.0)
+        self.assertAlmostEqual(result["segments"][0]["end"], 12.0, places=1)
+        self.assertAlmostEqual(result["duration"], 12.0, places=1)
 
 
 class ErrorHandlingTest(unittest.TestCase):

@@ -297,9 +297,9 @@ def _as_float(value):
         return None
 
 
-def _parse_response(raw, audio_path, model):
+def _parse_response(raw, audio_path, model, duration=None):
     """Normalise a transcription response into the public return shape."""
-    duration = _probe_duration(audio_path)
+    duration = duration if duration is not None else _probe_duration(audio_path)
     text = raw.decode("utf-8", errors="replace")
     data = None
     try:
@@ -350,6 +350,7 @@ def transcribe_kit(
     base_url=None,
     api_key=None,
     timeout=None,
+    duration=None,
 ):
     """Transcribe ``audio_path`` using the KIT KI-Toolbox transcription API.
 
@@ -372,6 +373,11 @@ def transcribe_kit(
         API key; see module docstring for the full resolution order.
     timeout : float, optional
         Request timeout in seconds (default ``DEFAULT_TIMEOUT``).
+    duration : float, optional
+        Audio duration in seconds, when the caller already probed it (the
+        KI-Toolbox endpoint returns no timestamps, so plain-text answers are
+        stretched over this duration; without it only WAV files can be
+        probed locally).
 
     Returns
     -------
@@ -407,7 +413,7 @@ def transcribe_kit(
     raw, _status = _post_multipart(
         url, resolved_key, body, content_type, effective_timeout
     )
-    return _parse_response(raw, audio_path, resolved_model)
+    return _parse_response(raw, audio_path, resolved_model, duration=duration)
 
 
 if __name__ == "__main__":  # pragma: no cover - manual smoke testing only

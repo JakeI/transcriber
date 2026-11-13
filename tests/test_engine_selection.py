@@ -36,8 +36,8 @@ class SegmentFormattingTest(unittest.TestCase):
         ]
         self.assertEqual(
             transcriber.segments_to_markdown(segments, timestamps=False),
-            "**Speaker 1:** My point is A.\n\n"
-            "**Speaker 2:** And I answer B. Continuing.")
+            "[00:00:00-00:00:02] **Speaker 1:** My point is A.\n\n"
+            "[00:00:02-00:00:06] **Speaker 2:** And I answer B. Continuing.")
 
     def test_timestamps_are_prefixed(self) -> None:
         segments = [{"start": 65.0, "end": 67.0, "text": "One minute in."}]
@@ -75,6 +75,119 @@ class EngineKitTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 transcriber.transcribe(Path("fake.m4a"), "small", None,
                                        False, "kit")
+
+    def test_kit_plain_text_is_split_over_speech(self) -> None:
+        import engine_kit
+        import types
+
+        fake = types.ModuleType("diarize")
+        fake._load_audio = lambda path: b"audio"
+        fake._detect_speech = lambda audio: [(0.0, 10.0), (13.0, 20.0)]
+        segments = [{"start": 0.0, "end": 0.0,
+                     "text": "Erster Satz. Zweiter Satz."}]
+        with patch.object(
+                engine_kit, "transcribe_kit",
+                return_value={"segments": segments, "language": "de",
+                              "model": "whisper-1", "duration": 20.0}), \
+             patch.dict(sys.modules, {"diarize": fake}):
+            body, detected, label, _participants = transcriber.transcribe(
+                Path("fake.mp3"), "small", None, True, "kit",
+                diarization=False)
+        # The plain text was spread over the two speech regions; the VAD
+        # gap between them separates the paragraphs, which now carry
+        # (approximate) time stamps instead of the 0→0 blob.
+        self.assertEqual(body,
+                         "[00:00:00] Erster Satz.\n\n[00:00:13] Zweiter Satz.")
+        self.assertEqual(label, "kit/whisper-1")
+
+
+class SplitTextOverSpeechTest(unittest.TestCase):
+    """Kit engine text reconstruction over locally detected speech."""
+
+    @staticmethod
+    def _fake_diarize(chunks: list[tuple[float, float]]):
+        import types
+
+        fake = types.ModuleType("diarize")
+        fake._load_audio = lambda path: b"audio"
+        fake._detect_speech = lambda audio: chunks
+        return fake
+
+    def test_sentences_follow_speech_regions(self) -> None:
+        segments = [{"start": 0.0, "end": 0.0,
+                     "text": "Erster Satz. Zweiter Satz. Dritter Satz."}]
+        fake = self._fake_diarize([(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual([s["text"] for s in result],
+                         ["Erster Satz.", "Zweiter Satz.", "Dritter Satz."])
+        self.assertEqual([s["start"] for s in result], [0.0, 10.0, 20.0])
+        self.assertEqual([s["end"] for s in result], [10.0, 20.0, 30.0])
+
+    def test_proportional_distribution(self) -> None:
+        # Two chunks of equal duration, four sentences: two each.
+        segments = [{"start": 0.0, "end": 0.0,
+                     "text": "A eins. B zwei. C drei. D vier."}]
+        fake = self._fake_diarize([(0.0, 10.0), (10.0, 20.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual(result[0]["text"], "A eins. B zwei.")
+        self.assertEqual(result[1]["text"], "C drei. D vier.")
+
+    def test_remainder_goes_to_last_chunk(self) -> None:
+        segments = [{"start": 0.0, "end": 0.0,
+                     "text": "Eins. Zwei. Drei. Vier."}]
+        fake = self._fake_diarize([(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        # Equal shares: the last chunk takes whatever is left over.
+        self.assertEqual([s["text"] for s in result],
+                         ["Eins.", "Zwei.", "Drei. Vier."])
+
+    def test_no_punctuation_splits_by_words(self) -> None:
+        segments = [{"start": 0.0, "end": 0.0,
+                     "text": "eins zwei drei"}]
+        fake = self._fake_diarize([(0.0, 10.0), (10.0, 20.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual(result[0]["text"], "eins")
+        self.assertEqual(result[1]["text"], "zwei drei")
+
+    def test_tiny_region_still_receives_its_first_sentence(self) -> None:
+        # Every speech region receives at least one token so no text is
+        # lost, even when a region is far too small to earn a full share;
+        # the last region takes whatever remains.
+        segments = [{"start": 0.0, "end": 0.0,
+                     "text": "Eins. Zwei. Drei. Vier."}]
+        fake = self._fake_diarize([(0.0, 30.0), (30.0, 31.0), (31.0, 60.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual([s["text"] for s in result],
+                         ["Eins. Zwei.", "Drei.", "Vier."])
+        self.assertEqual(result[1]["start"], 30.0)
+        self.assertEqual(result[1]["end"], 31.0)
+
+    def test_single_chunk_covers_the_whole_speech(self) -> None:
+        segments = [{"start": 0.0, "end": 0.0, "text": "Nur ein Satz."}]
+        fake = self._fake_diarize([(5.0, 25.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual(result,
+                         [{"start": 5.0, "end": 25.0, "text": "Nur ein Satz."}])
+
+    def test_falls_back_without_vad(self) -> None:
+        segments = [{"start": 0.0, "end": 0.0, "text": "Text."}]
+        # A None entry makes `import diarize` raise ImportError.
+        with patch.dict(sys.modules, {"diarize": None}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual(result, segments)
+
+    def test_empty_text_is_returned_as_is(self) -> None:
+        segments: list[dict] = []
+        fake = self._fake_diarize([(0.0, 10.0)])
+        with patch.dict(sys.modules, {"diarize": fake}):
+            result = transcriber.split_text_over_speech("x.mp3", segments)
+        self.assertEqual(result, segments)
 
 
 class DiarizationIntegrationTest(unittest.TestCase):
