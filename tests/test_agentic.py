@@ -81,7 +81,7 @@ class AgenticTest(unittest.TestCase):
 
     def run_cli(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [sys.executable, str(PROJECT / "run.py"), "--no-monitor",
+            [sys.executable, str(PROJECT / "run.py"), "--no-monitor", "--no-cleanup",
              "--step", "summarize",
              "--verbose", *args],
             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)

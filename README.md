@@ -12,10 +12,13 @@ A small pipeline that turns audio recordings into Obsidian notes:
   restricted `opencode` agent inside the vault (self-hosted KIT
   KI-Toolbox model by default). One recording containing several distinct
   meetings can produce one summary per meeting.
+- **`cleanup.py`** — recycles verified old recordings to the Windows
+  Recycle Bin once transcript and summaries fully match them (see
+  [Recording cleanup](#recording-cleanup)).
 - **`run.sh` / `run.py`** — the single entry point and CLI runner. It sets
-  all configuration once and launches the two applications one after the
-  other as independent processes. `run.sh` is the only command you
-  normally need.
+  all configuration once and launches the three steps (transcribe →
+  summarize → cleanup) one after the other as independent processes.
+  `run.sh` is the only command you normally need.
 - **`status.py` / `monitor.py`** — a shared monitoring status file, a
   `--status` command and a tiny local website showing it (see
   [Monitoring](#monitoring)).
@@ -54,11 +57,12 @@ other configuration is needed.
 ## Usage
 
 ```sh
-./run.sh                    # transcribe new recordings + generate missing summaries
+./run.sh                    # transcribe new recordings + generate missing summaries + cleanup
 ./run.sh --help             # all runner options
-./run.sh --dry-run          # check both steps; no model calls or new notes
+./run.sh --dry-run          # check all steps; no model calls, new notes or moved files
 ./run.sh --verbose          # timestamped debug output, progress, and tracebacks
 ./run.sh --step summarize --verbose   # debug only summary generation
+./run.sh --step cleanup --dry-run     # preview cleanup decisions without moving anything
 ./run.sh --status           # show the last run's monitoring status
 ./run.sh --monitor          # serve the status as a tiny local website
 ./run.sh --no-monitor       # run without the monitoring website
@@ -78,12 +82,14 @@ held until an entire step finishes.
 
 | Option | Description |
 | --- | --- |
-| `-v`, `--verbose` | Debug diagnostics and tracebacks from both applications |
+| `-v`, `--verbose` | Debug diagnostics and tracebacks from all steps |
 | `-q`, `--quiet` | Counts and errors only (the default, suitable for Obsidian) |
-| `--step all` | Run both steps (default) |
+| `--step all` | Run all three steps (default) |
 | `--step transcribe` | Run only transcription |
 | `--step summarize` | Run only summary generation |
-| `--dry-run` | Inspect both steps without writing notes or calling models |
+| `--step cleanup` | Run only recording cleanup |
+| `--no-cleanup` | Disable the cleanup step for this run |
+| `--dry-run` | Inspect all steps without writing notes, calling models or moving files |
 | `--limit N` | Generate at most N missing summaries |
 | `--summary-model MODEL` | Override `SUMMARY_MODEL` for this run |
 | `--timeout SECONDS` | Override the per-summary OpenCode timeout |
@@ -136,7 +142,7 @@ missing and are retried on the next run. Unusable OpenCode output
 being saved as a bogus summary. Increase `--timeout` for slow model calls if
 needed. Existing summaries remain untouched.
 
-Both applications are **stateless**: every run inspects the file system only.
+All three steps are **stateless**: every run inspects the file system only.
 
 - A transcript note is linked to its recording via the `source` field in its
   frontmatter, so recordings are skipped exactly as long as their note
@@ -145,7 +151,9 @@ Both applications are **stateless**: every run inspects the file system only.
   names as its `source`; if a run is interrupted, the next run simply
   catches up.
 - Existing files are never modified or deleted (details under
-  [Read-only vault guarantee](#read-only-vault-guarantee)).
+  [Read-only vault guarantee](#read-only-vault-guarantee)); the one
+  exception is [Recording cleanup](#recording-cleanup), which moves fully
+  verified old recordings to the Recycle Bin.
 
 ## Configuration
 
@@ -403,9 +411,71 @@ file contains only instructions for Obsidian, which builds the rows itself by
 scanning the folder — so the tool never rewrites it afterwards, and you can
 edit it freely.
 
+## Recording cleanup
+
+Cleanup runs automatically as the **third step** after transcribe and
+summarize. `--step cleanup` runs it alone, `--no-cleanup` disables it for a
+run, and `--dry-run` previews every decision without moving anything.
+
+A recording is moved to the Windows Recycle Bin — never permanently deleted —
+only if **all** of the following hold:
+
+- the file's modification time **and** its recording end time are both older
+  than 7 days;
+- a nonempty transcript note exists whose `source` is the recording filename
+  and whose filename/`recorded`/`start_time`/`end_time`/`duration` fields all
+  match the recording's actual metadata (embedded `creation_time` or StreamTap
+  stamp);
+- the transcript carries a valid 64-hex `recording_sha256` and
+  `recording_size_bytes` that match the file byte-for-byte — the SHA-256 is
+  recomputed and compared at cleanup time;
+- at least one nonempty summary note exists whose `source` is that
+  transcript's filename and whose `prev` wiki-link points at that transcript
+  (aliases and folder-qualified links are accepted; split meetings need only
+  one matching summary).
+
+If any check fails, the recording is kept and the reason is recorded; existing
+vault notes are never modified or deleted. Transcripts without
+`recording_sha256` (older notes) are never eligible — hashes are not
+backfilled.
+
+`recording_sha256`, `recording_size_bytes`, `recording_duration_seconds`,
+`recording_started_at` and `recording_ended_at` are written by `transcriber.py`
+into new transcript notes (hashing streams the file, see `recording_identity.py`).
+Recordings that change during transcription or hashing are never given a note.
+
+### Safety design
+
+The recycle is performed by `recycle_windows.ps1` via Windows PowerShell
+`IFileOperation` with recycle-only flags:
+
+- the script **independently re-verifies** path, size, age and SHA-256 inside
+  Windows immediately before deleting;
+- it refuses permanent-delete operations, symlinks/junctions, non-fixed
+  drives and anything outside a local Windows drive (`/mnt/x/...` paths only);
+- all data is passed as JSON on stdin, never interpolated into PowerShell;
+- success requires explicit Windows confirmation of a Recycle Bin item plus
+  the file no longer existing; on any doubt the file is kept and the outcome
+  is reported as unconfirmed;
+- there is **no fallback to permanent deletion**.
+
+### Monitoring and skip rules
+
+The monitor shows the cleanup step with recycled/kept counts, per-recording
+decisions (action, reason, matched transcript and summaries) and recycled
+bytes; the status JSON has a `cleanup` section. If a run dies mid-recycle,
+the decision is marked `unconfirmed` and you are told to check the Recycle
+Bin.
+
+The cleanup step is skipped automatically if a previous step was cancelled
+(SIGINT/SIGTERM). Per-step failures of transcribe or summarize do **not**
+skip cleanup.
+
 ## Read-only vault guarantee
 
-Existing files are never modified or deleted by either application:
+Existing files are never modified or deleted by the pipeline (the
+deliberate exception is [Recording cleanup](#recording-cleanup), which
+recycles verified old recordings — the recordings themselves, never notes):
 
 - Transcripts are only written for recordings that have no note yet (with
   `--force`, an existing note owned by that recording is overwritten —
@@ -573,6 +643,9 @@ Practical options for this workflow, roughly from least to most intrusive:
 | `telemetry.py` | Linux process-tree and host CPU/RAM sampling |
 | `diarize.py`     | speaker diarization (VAD + embeddings + clustering)  |
 | `summarizer.py`  | transcript notes → AI summaries via a restricted vault agent |
+| `cleanup.py`     | recycles verified old recordings to the Windows Recycle Bin |
+| `windows_trash.py` / `recycle_windows.ps1` | Windows-only recycling bridge (PowerShell + `IFileOperation`) |
+| `recording_identity.py` | streaming SHA-256 hashing of recordings |
 | `status.py`      | shared monitoring status file (atomic, locked)       |
 | `monitor.py`     | tiny local website for the status                    |
 | `pyproject.toml` | uv project definition (dependencies)                 |

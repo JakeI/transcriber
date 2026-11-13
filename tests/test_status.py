@@ -196,6 +196,32 @@ class StatusFileTest(unittest.TestCase):
                 self.assertIn(name, data["run"]["reason"])
 
 
+    def test_inflight_recycle_is_marked_unconfirmed_when_run_dies(self) -> None:
+        def inject(data):
+            data.setdefault("cleanup", {})["decisions"] = [
+                {"file": "old.mp3", "action": "recycling", "reason": "moving to Recycle Bin"},
+                {"file": "new.mp3", "action": "kept", "reason": "too recent"}]
+            return data
+
+        with patch.dict(os.environ, {"TRANSCRIBER_STATUS_FILE": str(self.path)}):
+            for exit_code, state in ((1, "failed"), (143, "interrupted"), (0, "finished")):
+                with self.subTest(exit_code=exit_code):
+                    status.run_started("all")
+                    status.modify(inject)
+                    status.run_finished(exit_code)
+                    data = status.read()
+                    self.assertEqual(data["run"]["state"], state)
+                    in_flight, kept = data["cleanup"]["decisions"]
+                    if exit_code:
+                        self.assertEqual(in_flight["action"], "unconfirmed")
+                        self.assertEqual(in_flight["reason_code"], "outcome_unconfirmed")
+                        self.assertIn("Recycle Bin", in_flight["reason"])
+                        self.assertEqual(kept["action"], "kept")
+                    else:
+                        self.assertEqual(in_flight["action"], "recycling")
+                        self.assertEqual(kept["action"], "kept")
+
+
 class ShowStatusTest(unittest.TestCase):
     def test_human_and_json_output(self) -> None:
         import contextlib

@@ -88,7 +88,7 @@ def positive_int(value: str) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="run.sh",
-        description="Transcribe new recordings, then generate missing summaries.",
+        description="Transcribe, summarize, then recycle verified recordings older than seven days.",
         epilog="Folder and model defaults come from environment variables set in run.sh.",
     )
     output = parser.add_mutually_exclusive_group()
@@ -98,10 +98,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="only show counts and errors (the default)")
     parser.add_argument("--log-file", type=Path,
                         help="append a copy of all output to a file outside the vault")
-    parser.add_argument("--step", choices=("all", "transcribe", "summarize"),
+    parser.add_argument("--step", choices=("all", "transcribe", "summarize", "cleanup"),
                         default="all", help="run only one step (default: all)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="check BOTH steps without writing notes or calling models")
+                        help="preview all selected steps without writing notes, calling models or recycling")
+    parser.add_argument("--no-cleanup", action="store_true",
+                        help="leave recordings in place; do not run the automatic recycling step")
     parser.add_argument("--limit", type=positive_int,
                         help="summarize at most N pending transcripts")
     parser.add_argument("--summary-model", help="override SUMMARY_MODEL")
@@ -128,7 +130,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--monitor-port", type=int, default=None,
                         help="first port for the monitoring website "
                              "(default TRANSCRIBER_MONITOR_PORT or 8765)")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.step == "cleanup" and args.no_cleanup:
+        parser.error("--step cleanup and --no-cleanup cannot be combined")
+    return args
 
 
 def start_monitor(preferred_port: int) -> tuple | None:
@@ -237,7 +242,7 @@ def show_status(raw: bool = False) -> int:
     any_failed = bool(run.get("error"))
     if run.get("error"):
         print(f"  ERROR: {run['error']}")
-    for step in ("transcribe", "summarize"):
+    for step in run.get("steps", ["transcribe", "summarize", "cleanup"]):
         info = data.get(step)
         if not isinstance(info, dict):
             continue
@@ -250,6 +255,11 @@ def show_status(raw: bool = False) -> int:
         if info.get("current"):
             line += f", current: {info['current']}"
         print(line + ")")
+        if step == "cleanup":
+            print(f"  Windows Recycle Bin: {info.get('recycled', 0)} recycled, "
+                  f"{info.get('kept', 0)} kept")
+            for decision in info.get("decisions", []):
+                print(f"  {decision['action']}: {decision['file']} — {decision['reason']}")
         item = info.get("item") or {}
         if item:
             print(f"  {item.get('phase', '?')}: {percent(item.get('progress_percent'))}; "
@@ -354,12 +364,18 @@ def main(argv: list[str] | None = None) -> int:
             if args.limit is not None:
                 options += ["--limit", str(args.limit)]
             steps.append(("summarizer", options))
+        if not args.no_cleanup:
+            options = common.copy()
+            if args.tz is not None:
+                options += ["--tz", args.tz]
+            steps.append(("cleanup", options))
+        step_names = {"transcriber": "transcribe", "summarizer": "summarize", "cleanup": "cleanup"}
 
         monitor_server = tracker = process = None
         exit_code = 1
         reason = "Runner stopped unexpectedly"
         if not args.dry_run:
-            status.run_started(args.step)
+            status.run_started(args.step, steps=[step_names[name] for name, _ in steps])
         cleanup.enter_context(handle_interrupts())
         try:
             if not args.dry_run:
@@ -371,11 +387,12 @@ def main(argv: list[str] | None = None) -> int:
                 }})
                 from telemetry import RuntimeTracker
                 tracker = RuntimeTracker().start()
-                try:
-                    for created in ensure_vault_files(env):
-                        debug(f"Created vault helper file: {created}")
-                except OSError as exc:
-                    emit(f"warning: could not create vault helper files: {exc}", error=True)
+                if args.step != "cleanup":
+                    try:
+                        for created in ensure_vault_files(env):
+                            debug(f"Created vault helper file: {created}")
+                    except OSError as exc:
+                        emit(f"warning: could not create vault helper files: {exc}", error=True)
                 if not args.no_monitor:
                     try:
                         preferred = (args.monitor_port if args.monitor_port is not None
@@ -393,12 +410,16 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 0
             reason = "Completed successfully"
             for name, options in steps:
+                step = step_names[name]
+                if exit_code and name != "cleanup":
+                    if not args.dry_run:
+                        status.step_skipped(step, "Not started: " + reason)
+                    continue
                 command = [sys.executable, "-u", str(project / f"{name}.py"), *options]
                 step_started = time.monotonic()
                 debug(f"Starting {name}: {shlex.join(command)}")
                 process = None
                 recent_output = []
-                step = "summarize" if name == "summarizer" else "transcribe"
                 try:
                     process = subprocess.Popen(
                         command, cwd=project, env=env, stdout=subprocess.PIPE,
@@ -415,30 +436,33 @@ def main(argv: list[str] | None = None) -> int:
                     code = process.wait()
                 except OSError as exc:
                     terminate_worker(process)
-                    reason = redact(str(exc))
+                    failure = redact(str(exc))
+                    reason = failure if exit_code == 0 else reason + "; " + failure
                     if args.verbose:
                         emit(traceback.format_exc(), error=True)
                     emit(f"error: {name}: {reason}", error=True)
-                    exit_code = 1
+                    exit_code = exit_code or 1
                     if not args.dry_run:
                         status.add_step_error(step, name, reason)
                         status.step_finished(step, ok=False, extra={"error": reason})
-                    break
+                    continue
                 debug(f"{name} exited {code} after {time.monotonic() - step_started:.1f}s")
                 if code:
-                    exit_code = code if code > 0 else 128 - code
-                    reason = (f"{name} terminated by {signal.Signals(-code).name}" if code < 0
-                              else f"{name} failed (exit {code})")
-                    emit(f"error: {reason}. Debug with: ./run.sh --verbose --step {step}",
+                    failure = (f"{name} terminated by {signal.Signals(-code).name}" if code < 0
+                               else f"{name} failed (exit {code})")
+                    reason = failure if exit_code == 0 else reason + "; " + failure
+                    exit_code = exit_code or (code if code > 0 else 128 - code)
+                    emit(f"error: {failure}. Debug with: ./run.sh --verbose --step {step}",
                          error=True)
                     if not args.dry_run:
                         info = status.read().get(step, {})
                         if info.get("state") != "failed":
                             status.step_finished(step, ok=False, extra={
-                                "error": reason, "output_tail": recent_output,
+                                "error": failure, "output_tail": recent_output,
                             })
                         status.update({"run": {"error": reason}})
-                    break
+                    if code < 0 or code in (130, 143):
+                        break  # cancellation must not start a new recycle operation
         except (RunInterrupted, KeyboardInterrupt) as exc:
             signum = exc.signum if isinstance(exc, RunInterrupted) else signal.SIGINT
             exit_code = 128 + signum

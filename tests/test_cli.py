@@ -95,12 +95,14 @@ class CLITest(unittest.TestCase):
         return transcript.with_name(transcript.name.replace("Transcript from ", "Summary from ", 1))
 
     def run_cli(self, *args: str, launcher: bool = False,
-                monitor: bool = False) -> subprocess.CompletedProcess:
+                monitor: bool = False, cleanup: bool = False) -> subprocess.CompletedProcess:
         command = ([str(PROJECT / "run.sh")] if launcher
                    else [sys.executable, str(PROJECT / "run.py")])
         # Tests assert exact output; the monitor website line is opt-in.
         if not monitor and "--status" not in args:
             args = ("--no-monitor", *args)
+        if not cleanup:
+            args = ("--no-cleanup", *args)
         return subprocess.run(command + list(args), cwd=self.root, env=self.env,
                               capture_output=True, text=True, timeout=30)
 
@@ -140,6 +142,91 @@ class CLITest(unittest.TestCase):
         self.assertIn(f'prev: "[[{transcript.stem}]]"', summary)
         self.assertIn("languages: [en]", summary)
 
+    def test_cleanup_runs_by_default_and_is_in_final_status(self) -> None:
+        import json
+        self.transcript()
+        result = self.run_cli(cleanup=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "transcripts: 0\nsummaries: 1\nrecycled: 0\n")
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["steps"], ["transcribe", "summarize", "cleanup"])
+        self.assertEqual(data["cleanup"]["state"], "done")
+        self.assertEqual(data["cleanup"]["recycled"], 0)
+        self.assertEqual(data["run"]["progress_percent"], 100)
+
+    def test_cleanup_still_checks_safe_candidates_after_summary_failure(self) -> None:
+        import json
+        self.transcript()
+        self.env["FAKE_MODE"] = "failure"
+        result = self.run_cli(cleanup=True)
+        self.assertEqual(result.returncode, 1)
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["summarize"]["state"], "failed")
+        self.assertEqual(data["cleanup"]["state"], "done")
+        self.assertEqual(data["run"]["state"], "failed")
+
+    def test_cleanup_only_dry_run_does_not_create_vault_helpers(self) -> None:
+        self.transcript()
+        before = set(self.vault.rglob("*"))
+        result = self.run_cli("--step", "cleanup", "--dry-run", cleanup=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "recycled: 0 (dry run)\n")
+        self.assertEqual(set(self.vault.rglob("*")), before)
+        self.assertFalse(self.called.exists())
+
+    def test_cleanup_never_starts_after_a_cancelled_child(self) -> None:
+        import json
+        import run
+        self.transcript()
+        commands = []
+        real_popen = subprocess.Popen
+
+        class CancelledChild:
+            pid = 4242
+            stdout = io.StringIO("")
+
+            def wait(self) -> int:
+                return 130
+
+        def fake_popen(args, *positional, **keyword):
+            commands.append(args)
+            if any(str(part).endswith("summarizer.py") for part in args):
+                return CancelledChild()
+            return real_popen(args, *positional, **keyword)
+
+        with patch.dict(os.environ, self.env), \
+             patch.object(run.subprocess, "Popen", side_effect=fake_popen), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            code = run.main(["--step", "summarize", "--no-monitor"])
+        self.assertEqual(code, 130)
+        self.assertTrue(commands)
+        self.assertFalse(any("cleanup.py" in str(part) for call in commands for part in call))
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["state"], "interrupted")
+        self.assertEqual(data["cleanup"]["state"], "skipped")
+
+    def test_cleanup_is_skipped_when_the_runner_is_interrupted(self) -> None:
+        import json
+        self.transcript()
+        self.env["FAKE_DELAY"] = "30"
+        process = subprocess.Popen(
+            [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
+             "--no-monitor"], cwd=self.root, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(2)
+            process.send_signal(signal.SIGTERM)
+            process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 143)
+            data = json.loads((self.root / "status.json").read_text())
+            self.assertEqual(data["run"]["state"], "interrupted")
+            self.assertEqual(data["cleanup"]["state"], "skipped")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
     def test_live_monitor_serves_progress_and_resources_during_run(self) -> None:
         import json
         import urllib.request
@@ -147,7 +234,7 @@ class CLITest(unittest.TestCase):
         self.env["FAKE_DELAY"] = "3"
         process = subprocess.Popen(
             [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
-             "--monitor-port", "0"], cwd=self.root, env=self.env,
+             "--monitor-port", "0", "--no-cleanup"], cwd=self.root, env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             url = process.stdout.readline().strip()
@@ -268,7 +355,7 @@ class CLITest(unittest.TestCase):
         self.env["FAKE_DELAY"] = "30"
         process = subprocess.Popen(
             [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
-             "--monitor-port", "0"], cwd=self.root, env=self.env,
+             "--monitor-port", "0", "--no-cleanup"], cwd=self.root, env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             url = process.stdout.readline().strip()
@@ -299,7 +386,7 @@ class CLITest(unittest.TestCase):
              patch("telemetry.RuntimeTracker", side_effect=RuntimeError("synthetic startup failure")), \
              contextlib.redirect_stdout(io.StringIO()), \
              contextlib.redirect_stderr(io.StringIO()):
-            code = run.main(["--step", "summarize", "--no-monitor"])
+            code = run.main(["--step", "summarize", "--no-monitor", "--no-cleanup"])
         self.assertEqual(code, 1)
         data = json.loads((self.root / "status.json").read_text())
         self.assertEqual(data["run"]["state"], "failed")

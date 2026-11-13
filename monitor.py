@@ -150,7 +150,7 @@ def render_view(data: dict) -> str:
         f'<strong>{percent(run.get("progress_percent"))}</strong></div>'
         + bar(run.get("progress_percent"), "Overall progress")
         + '<p class="muted"><small>Steps are equally weighted; transcription uses audio duration, '
-        'summaries use transcript size. Estimates are not guarantees.</small></p>'
+        'summaries use transcript size; cleanup counts recordings. Estimates are not guarantees.</small></p>'
         + f'<p>Elapsed <strong>{duration(run.get("elapsed_seconds"))}</strong> · '
         f'remaining ≈ <strong>{duration(run.get("eta_seconds"))}</strong></p>'
         '<details id="run-details"><summary>Run details</summary>'
@@ -161,17 +161,20 @@ def render_view(data: dict) -> str:
                    ("Log file", run.get("log_file")), ("Exit code", run.get("exit"))])
         + '</details></section>')
     resource_position = len(sections)
-    for step in run.get("steps", ["transcribe", "summarize"]):
+    for step in run.get("steps", ["transcribe", "summarize", "cleanup"]):
         info = data.get(step)
         if not isinstance(info, dict):
             continue
         completed = info.get("completed", info.get("done", 0) + info.get("failed", 0))
+        counts = (f'{info.get("recycled", 0)} recycled · {info.get("kept", 0)} kept'
+                  if step == "cleanup" else
+                  f'{esc(info.get("written", info.get("done", 0)))} notes written')
         sections.append(
             f'<section class="card"><div class="row"><h2>{esc(step.title())}</h2>'
             f'<span class="badge {esc(info.get("state"))}">{esc(info.get("state"))}</span></div>'
             + bar(info.get("progress_percent"), f"{step} queue progress")
             + f'<p>{esc(completed)} / {esc(info.get("total"))} inputs processed · '
-            f'{esc(info.get("written", info.get("done", 0)))} notes written · '
+            f'{counts} · '
             f'<span class="{"failed" if info.get("failed") else ""}">{info.get("failed", 0)} failed</span>'
             f' · {percent(info.get("progress_percent"))}</p>'
             f'<p class="muted">Elapsed {duration(info.get("elapsed_seconds"))} · '
@@ -179,6 +182,12 @@ def render_view(data: dict) -> str:
         if step == "summarize":
             model = info.get("model") or run.get("summary_model") or (info.get("item") or {}).get("model")
             sections.append(f'<p class="summary-model">Summary model: <code>{esc(model)}</code></p>')
+        if step == "cleanup":
+            sections.append(
+                '<p>Windows Recycle Bin only · requires verified age, transcript times/name, '
+                'SHA-256 and linked summaries.</p>'
+                + details([("Older than", info.get("cutoff")),
+                           ("Audio recycled", memory(info.get("bytes_recycled", 0)))]))
         if info.get("reason"):
             sections.append(f'<p class="muted">{esc(info["reason"])}</p>')
         item = info.get("item") or {}
@@ -210,6 +219,11 @@ def render_view(data: dict) -> str:
                      f'{item["tokens"].get("output", 0)}' if item.get("tokens") else None),
                     ("Last tool", item.get("last_tool")),
                     ("Agent", item.get("agent")), ("Output", item.get("output")),
+                    ("Recording", item.get("recording")),
+                    ("Verified transcript", item.get("transcript")),
+                    ("Linked summaries", ", ".join(item["summaries"]) if item.get("summaries") else None),
+                    ("SHA-256 verified", item.get("sha256_verified")),
+                    ("Bytes hashed", item.get("bytes_hashed")),
                 ]))
         elif info.get("current"):
             sections.append(f'<p class="file">{esc(info["current"])}</p>')
@@ -219,7 +233,23 @@ def render_view(data: dict) -> str:
             last = info["last_item"]
             sections.append(f'<p>Last active file: <span class="file">{esc(last.get("name"))}</span>'
                             f' · phase: {esc(last.get("phase"))}</p>')
-        if info.get("items"):
+        if step == "cleanup" and info.get("decisions"):
+            sections.append(
+                '<details id="cleanup-decisions"><summary>Recording cleanup decisions</summary>'
+                '<div class="scroll"><table><tr><th>Recording</th><th>Action</th>'
+                '<th>Why / matching notes</th></tr>')
+            for decision in info["decisions"]:
+                proof = []
+                if decision.get("transcript"):
+                    proof.append(decision["transcript"])
+                proof.extend(decision.get("summaries", []))
+                sections.append(
+                    f'<tr><td>{esc(decision["file"])}</td><td>{esc(decision["action"])}</td>'
+                    f'<td>{esc(decision["reason"])}'
+                    + ("<br><small>" + "<br>".join(esc(name) for name in proof) + "</small>" if proof else "")
+                    + "</td></tr>")
+            sections.append("</table></div></details>")
+        elif info.get("items"):
             sections.append(f'<details id="{esc(step)}-files"><summary>Recent files</summary><div class="scroll"><table>'
                             '<tr><th>Input</th><th>State</th><th>Time</th><th>Notes</th></tr>')
             for entry in reversed(info["items"][-20:]):
@@ -256,7 +286,7 @@ def render_view(data: dict) -> str:
     errors = []
     if run.get("error"):
         errors.append(f'<p>{esc(run["error"])}</p>')
-    for step in ("transcribe", "summarize"):
+    for step in ("transcribe", "summarize", "cleanup"):
         info = data.get(step, {})
         if info.get("error"):
             errors.append(f'<p><strong>{step}</strong></p><pre>{esc(info["error"])}</pre>')

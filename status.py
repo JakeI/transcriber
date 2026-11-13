@@ -157,6 +157,13 @@ def step_finished(step: str, *, ok: bool, extra: dict | None = None,
     modify(change, path)
 
 
+def step_skipped(step: str, reason: str, path: Path | None = None) -> None:
+    def change(data):
+        _finish_step(data.setdefault(step, {}), "skipped", time.time(), reason)
+        return data
+    modify(change, path)
+
+
 def _finish_step(info: dict, state: str, ended_at: float, reason: str) -> None:
     """Close live activity without losing the file/phase where a run stopped."""
     item = info.get("item")
@@ -176,8 +183,8 @@ def _finish_step(info: dict, state: str, ended_at: float, reason: str) -> None:
 
 
 def run_started(step: str, total: dict | None = None,
-                path: Path | None = None) -> None:
-    steps = ["transcribe", "summarize"] if step == "all" else [step]
+                 path: Path | None = None, *, steps: list[str] | None = None) -> None:
+    steps = steps if steps is not None else ["transcribe", "summarize"] if step == "all" else [step]
     fields = {
         "schema_version": 2,
         "run": {"state": "running", "step": step, "started": _now(),
@@ -227,6 +234,15 @@ def run_finished(exit_code: int, path: Path | None = None, *,
                     interrupted and step == run.get("step") and info.get("state") == "failed"):
                 _finish_step(info, "interrupted" if interrupted else "failed",
                              ended_at, message)
+        if exit_code != 0:
+            # An in-flight Windows recycle whose confirmation never arrived
+            # must not be reported as either kept or recycled.
+            for decision in data.get("cleanup", {}).get("decisions", []):
+                if decision.get("action") == "recycling":
+                    decision.update(
+                        action="unconfirmed", reason_code="outcome_unconfirmed",
+                        reason=redact(message)
+                        + "; recycling was not confirmed. Check the Windows Recycle Bin.")
         return data
     modify(change, path)
 
@@ -313,7 +329,7 @@ def snapshot(data: dict, now: float | None = None) -> dict:
             0, (run.get("finished_at") or now) - run["started_at"])
     fractions = []
     etas = []
-    for step in run.get("steps", ["transcribe", "summarize"]):
+    for step in run.get("steps", ["transcribe", "summarize", "cleanup"]):
         info = data.get(step, {})
         if not info:
             continue
