@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from typing import Any
 
 import numpy as np
@@ -90,6 +91,7 @@ def assign_speakers(
     *,
     min_speakers: int = 1,
     max_speakers: int = 8,
+    progress=None,
 ) -> list[dict]:
     """Return a new list of segments, each with a ``"speaker"`` key added.
 
@@ -101,7 +103,7 @@ def assign_speakers(
     """
     segments = list(segments)
     try:
-        return _diarize(audio_path, segments, min_speakers, max_speakers)
+        return _diarize(audio_path, segments, min_speakers, max_speakers, progress)
     except Exception:
         logger.warning(
             "Speaker diarization failed; returning segments without speaker "
@@ -215,14 +217,20 @@ def _build_encoder() -> Any:
 
 
 def _embed_chunks(
-    encoder: Any, audio: np.ndarray, windows: list[tuple[float, float]]
+    encoder: Any, audio: np.ndarray, windows: list[tuple[float, float]],
+    progress=None,
 ) -> list[dict]:
     """Embed each speech window; returns ``{start, end, embedding}`` dicts."""
     from resemblyzer import preprocess_wav
 
     embedded: list[dict] = []
     min_samples = int(_MIN_EMBED_S * SAMPLE_RATE)
-    for start, end in windows:
+    last_report = 0
+    for index, (start, end) in enumerate(windows, 1):
+        if progress and (time.monotonic() - last_report >= .5 or index == len(windows)):
+            progress("speaker embeddings", .15 + .7 * (index - 1) / len(windows),
+                     windows_done=index - 1, windows_total=len(windows))
+            last_report = time.monotonic()
         piece = audio[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
         if piece.size < min_samples:
             continue
@@ -355,21 +363,34 @@ def _map_segments_to_speakers(
 
 
 def _diarize(
-    audio_path: Any, segments: list[dict], min_speakers: int, max_speakers: int
+    audio_path: Any, segments: list[dict], min_speakers: int, max_speakers: int,
+    progress=None,
 ) -> list[dict]:
     if not segments:
         return []
+    if progress:
+        progress("decoding audio", 0)
     audio = _load_audio(audio_path)
+    if progress:
+        progress("detecting speech", .05)
     speech = _detect_speech(audio)
     windows = _split_windows(speech)
+    if progress:
+        progress("loading speaker encoder", .1, windows_total=len(windows))
     encoder = _build_encoder()
-    embedded = _embed_chunks(encoder, audio, windows)
+    embedded = (_embed_chunks(encoder, audio, windows, progress)
+                if progress else _embed_chunks(encoder, audio, windows))
     if not embedded:
         raise RuntimeError("no embeddable speech windows were found")
+    if progress:
+        progress("clustering speakers", .9, windows_done=len(embedded),
+                 windows_total=len(windows))
     labels = _cluster_labels(
         np.stack([chunk["embedding"] for chunk in embedded]),
         min_speakers,
         max_speakers,
     )
     _name_speakers(embedded, labels)
+    if progress:
+        progress("mapping speaker turns", 1, speakers=len(set(labels)))
     return _map_segments_to_speakers(segments, embedded)

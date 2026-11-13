@@ -2,7 +2,7 @@
 """Shared status file for monitoring transcriber runs.
 
 The runner, the transcriber and the summarizer all merge small JSON
-updates into one status file (default /tmp/opencode/transcriber-status.json,
+updates into one status file (default /tmp/transcrber-status.json,
 override with TRANSCRIBER_STATUS_FILE).  Writes are atomic (write to a
 temporary file, then rename) and serialized with a lock file, so a crashed
 run can never corrupt the status and concurrent transcriber/summarizer
@@ -18,9 +18,12 @@ import datetime as dt
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
-DEFAULT_STATUS_FILE = "/tmp/opencode/transcriber-status.json"
+from diagnostics import redact
+
+DEFAULT_STATUS_FILE = "/tmp/transcrber-status.json"
 
 # Shape of the document (all keys optional, merged individually):
 # {
@@ -58,7 +61,8 @@ def read(path: Path | None = None) -> dict:
     """Read the current status; empty dict when missing or corrupt."""
     target = Path(path) if path else status_file()
     try:
-        return json.loads(target.read_text(encoding="utf-8"))
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except FileNotFoundError:
         return {}
     except (OSError, ValueError):
@@ -86,6 +90,8 @@ def modify(change, path: Path | None = None) -> dict:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             merged = change(read(target))
+            merged["updated"] = _now()
+            merged = snapshot(merged)
             # Write next to the target so os.replace stays on one filesystem.
             handle = tempfile.NamedTemporaryFile(
                 "w", encoding="utf-8", dir=target.parent,
@@ -106,7 +112,7 @@ def modify(change, path: Path | None = None) -> dict:
 def add_step_error(step: str, item: str, message: str,
                    path: Path | None = None) -> None:
     """Record one failed item (file) on a step and keep the step running."""
-    entry = {"item": item, "error": message[:500]}
+    entry = {"item": item, "error": redact(message)[:4000], "time": _now()}
 
     def change(state: dict) -> dict:
         step_state = dict(state.get(step) or {})
@@ -121,10 +127,17 @@ def add_step_error(step: str, item: str, message: str,
 
 
 def step_started(step: str, extra: dict | None = None,
-                 path: Path | None = None) -> None:
-    update({"run": {"state": "running", "step": step},
-            step: {"state": "running", "current": None, "done": 0,
-                   "total": None, **(extra or {})}}, path=path)
+                  path: Path | None = None) -> None:
+    def change(state):
+        state.setdefault("run", {}).update(state="running", step=step)
+        state[step] = {
+            "state": "running", "started": _now(), "started_at": time.time(),
+            "current": None, "item": None, "done": 0, "failed": 0,
+            "completed": 0, "written": 0, "total": None, "errors": [],
+            "completed_weight": 0, "items": [], **(extra or {}),
+        }
+        return state
+    modify(change, path)
 
 
 def step_progress(step: str, *, current: str | None, done: int,
@@ -136,23 +149,195 @@ def step_progress(step: str, *, current: str | None, done: int,
 def step_finished(step: str, *, ok: bool, extra: dict | None = None,
                   path: Path | None = None) -> None:
     update({step: {"state": "done" if ok else "failed",
-                   "current": None, **(extra or {})}}, path=path)
+                   "current": None, "item": None, "finished": _now(),
+                   "finished_at": time.time(), **(extra or {})}}, path=path)
 
 
 def run_started(step: str, total: dict | None = None,
                 path: Path | None = None) -> None:
+    steps = ["transcribe", "summarize"] if step == "all" else [step]
     fields = {
+        "schema_version": 2,
         "run": {"state": "running", "step": step, "started": _now(),
+                "started_at": time.time(), "requested_step": step,
+                "steps": steps,
                 "pid": os.getpid(), "host": os.uname().nodename,
                 "finished": None, "exit": None},
+        **{name: {"state": "pending", "current": None, "done": 0,
+                  "completed": 0, "failed": 0, "total": None}
+           for name in steps},
     }
     if total:
         for name, count in total.items():
             fields[name] = {"state": "pending", "current": None,
                             "done": 0, "total": count}
-    update(fields, path=path)
+    # A new run must not inherit stale errors, counters, or resource samples.
+    modify(lambda old: dict(fields, timing=old.get("timing", {})), path)
 
 
 def run_finished(exit_code: int, path: Path | None = None) -> None:
     update({"run": {"state": "finished" if exit_code == 0 else "failed",
-                    "finished": _now(), "exit": exit_code}}, path=path)
+                     "finished": _now(), "finished_at": time.time(),
+                     "exit": exit_code}}, path=path)
+
+
+def item_started(step: str, name: str, *, weight: float = 1,
+                 timing_key: str = "", path: Path | None = None,
+                 **details) -> None:
+    """Start one input file; weight is audio seconds or transcript size."""
+    def change(state):
+        info = state.setdefault(step, {})
+        timing = state.get("timing", {}).get(timing_key, {})
+        rate = (timing.get("seconds", 0) / timing["weight"]
+                if timing.get("weight") else None)
+        info.update(state="running", current=name, item={
+            "name": name, "started": _now(), "started_at": time.time(),
+            "weight": max(1, weight or 1), "timing_key": timing_key,
+            "expected_seconds": rate * max(1, weight or 1) if rate else None,
+            "phase": "preparing", "phase_started_at": time.time(),
+            "progress": 0, "phase_progress": None, **details,
+        })
+        return state
+    modify(change, path)
+
+
+def item_progress(step: str, phase: str, *, progress: float | None = None,
+                  phase_progress: float | None = None,
+                  path: Path | None = None, **details) -> None:
+    """Publish a real checkpoint or measurable fraction, never transcript text."""
+    if not read(path).get(step, {}).get("item"):
+        return
+    def change(state):
+        info = state.get(step, {})
+        item = info.get("item")
+        if not item:  # library calls outside a running pipeline have no status
+            return state
+        if item.get("phase") != phase:
+            item["phase_started_at"] = time.time()
+        item.update(phase=phase, phase_progress=phase_progress, **details)
+        if progress is not None:
+            item["progress"] = max(item.get("progress") or 0,
+                                   min(1, max(0, progress)))
+        return state
+    modify(change, path)
+
+
+def item_finished(step: str, *, ok: bool, written: int = 0,
+                  path: Path | None = None) -> None:
+    def change(state):
+        info = state.get(step, {})
+        item = info.get("item")
+        if not item:
+            return state
+        seconds = max(0, time.time() - item["started_at"])
+        weight = item["weight"]
+        entry = dict(item, state="done" if ok else "failed",
+                     elapsed_seconds=seconds, finished=_now(), written=written)
+        info["items"] = (info.get("items", []) + [entry])[-100:]
+        info["completed"] = info.get("completed", 0) + 1
+        info["done"] = info.get("done", 0) + int(ok)
+        info["failed"] = info.get("failed", 0) + int(not ok)
+        info["written"] = info.get("written", 0) + written
+        info["completed_weight"] = info.get("completed_weight", 0) + weight
+        info.update(current=None, item=None)
+        if ok and item.get("timing_key"):
+            timing = state.setdefault("timing", {}).setdefault(
+                item["timing_key"], {"seconds": 0, "weight": 0, "samples": 0})
+            timing.update(seconds=timing["seconds"] + seconds,
+                          weight=timing["weight"] + weight,
+                          samples=timing["samples"] + 1)
+        return state
+    modify(change, path)
+
+
+def snapshot(data: dict, now: float | None = None) -> dict:
+    """Derive elapsed times, weighted completion and explicitly approximate ETAs."""
+    # Work on a copy so renderers never mutate a caller's status fixture.
+    data = json.loads(json.dumps(data))
+    now = time.time() if now is None else now
+    run = data.get("run", {})
+    if run.get("started_at") is not None:
+        run["elapsed_seconds"] = max(
+            0, (run.get("finished_at") or now) - run["started_at"])
+    fractions = []
+    etas = []
+    for step in run.get("steps", ["transcribe", "summarize"]):
+        info = data.get(step, {})
+        if not info:
+            continue
+        if info.get("started_at") is not None:
+            info["elapsed_seconds"] = max(
+                0, (info.get("finished_at") or now) - info["started_at"])
+        item = info.get("item") or {}
+        fraction = item.get("progress") or 0
+        eta = None
+        basis = "checkpoints"
+        if item:
+            elapsed = max(0, now - item["started_at"])
+            item["elapsed_seconds"] = elapsed
+            item["phase_elapsed_seconds"] = max(0, now - item["phase_started_at"])
+            expected = item.get("expected_seconds")
+            if expected and item.get("phase_progress") is None:
+                fraction = max(fraction, min(.95, elapsed / expected))
+                eta = max(0, expected - elapsed)
+                basis = "previous successful files (estimate)"
+            elif fraction >= .1 and elapsed >= 2:
+                eta = elapsed * (1 - fraction) / fraction
+                basis = "measured checkpoints / audio position (estimate)"
+            item.update(progress_percent=round(fraction * 100, 1),
+                        eta_seconds=eta, estimate_basis=basis)
+        completed = info.get("completed", info.get("done", 0) + info.get("failed", 0))
+        total = info.get("total")
+        weight = info.get("total_weight")
+        if info.get("state") == "done":
+            progress = 1.0
+            eta = 0
+        elif total is None:
+            progress = None
+        elif not total:
+            progress = 1.0
+        elif weight:
+            progress = min(1, (info.get("completed_weight", 0)
+                               + (item.get("weight", 0) * fraction)) / weight)
+        else:
+            progress = min(1, (completed + fraction) / total)
+        if info.get("finished_at") is not None:
+            eta = 0
+        # Estimate remaining queue work from observed processing rate.
+        if item and eta is not None and weight:
+            spent_weight = info.get("completed_weight", 0) + item["weight"]
+            remaining = max(0, weight - spent_weight)
+            rate = (elapsed + eta) / item["weight"]
+            eta += remaining * rate
+        info.update(progress_percent=round(progress * 100, 1) if progress is not None else None,
+                    eta_seconds=eta, estimate_basis=basis)
+        fractions.append(progress)
+        etas.append(eta)
+    run["progress_percent"] = (round(sum(p or 0 for p in fractions)
+                                     / len(fractions) * 100, 1) if fractions else None)
+    run["eta_seconds"] = (sum(etas) if etas and all(e is not None for e in etas) else None)
+    return data
+
+
+def refresh(resources: dict | None = None, path: Path | None = None) -> None:
+    """Heartbeat, including rolling CPU/RAM samples and peak values."""
+    def change(state):
+        if resources:
+            previous = state.get("resources", {})
+            history = previous.get("history", []) + [{
+                "time": time.time(),
+                "cpu_percent": resources.get("process", {}).get("cpu_percent"),
+                "rss_bytes": resources.get("process", {}).get("rss_bytes"),
+                "system_cpu_percent": resources.get("system", {}).get("cpu_percent"),
+            }]
+            resources["history"] = history[-90:]
+            resources["peak_rss_bytes"] = max(
+                previous.get("peak_rss_bytes", 0),
+                resources.get("process", {}).get("rss_bytes") or 0)
+            resources["peak_cpu_percent"] = max(
+                previous.get("peak_cpu_percent", 0),
+                resources.get("process", {}).get("cpu_percent") or 0)
+            state["resources"] = resources
+        state["heartbeat_at"] = time.time()
+        return state
+    modify(change, path)

@@ -18,6 +18,7 @@ import summarizer
 PROJECT = Path(__file__).resolve().parents[1]
 
 FAKE_OPENCODE = '''
+import json
 import os
 import sys
 import time
@@ -25,11 +26,21 @@ from pathlib import Path
 if "--version" in sys.argv:
     print("opencode-test 1.0")
     sys.exit(0)
+if sys.argv[1:4] == ["api", "post", "/api/session"]:
+    if os.environ.get("FAKE_MODE") == "setup_failure":
+        print('Error: Agent not found: "transcriber-summary"', file=sys.stderr)
+        sys.exit(1)
+    data = json.loads(sys.argv[sys.argv.index("--data") + 1])
+    assert data["agent"] == "transcriber-summary"
+    assert Path(data["location"]["directory"], ".opencode/agents/transcriber-summary.md").is_file()
+    print(json.dumps({"data": {"id": "ses_fixture_summary"}}))
+    sys.exit(0)
 prompt = sys.stdin.read()
 if any("<<<TRANSCRIPT" in arg for arg in sys.argv):
     print("prompt must be sent on stdin", file=sys.stderr)
     sys.exit(9)
 Path(os.environ["FAKE_CALLED"]).write_text(str(len(prompt)))
+time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
 mode = os.environ.get("FAKE_MODE", "success")
 if mode == "failure" or "FAIL_THIS_REQUEST" in prompt:
     print("provider rejected request; Authorization: Bearer PRIVATE_CREDENTIAL", file=sys.stderr)
@@ -106,7 +117,7 @@ class CLITest(unittest.TestCase):
         self.transcript()
         result = self.run_cli("--step", "transcribe", monitor=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("monitor: http://localhost:18765", result.stdout)
+        self.assertEqual(result.stdout.splitlines()[0], "http://localhost:18765")
         self.assertIn("transcripts: 0", result.stdout)
         # The run state (including the monitor round trip) is recorded in
         # the status file next to the fixture; page rendering is covered in
@@ -127,6 +138,57 @@ class CLITest(unittest.TestCase):
         self.assertIn("type: recording/summary", summary)
         self.assertIn(f'prev: "[[{transcript.stem}]]"', summary)
         self.assertIn("languages: [en]", summary)
+
+    def test_live_monitor_serves_progress_and_resources_during_run(self) -> None:
+        import json
+        import urllib.request
+        self.transcript()
+        self.env["FAKE_DELAY"] = "3"
+        process = subprocess.Popen(
+            [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
+             "--monitor-port", "0"], cwd=self.root, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            url = process.stdout.readline().strip()
+            self.assertRegex(url, r"^http://localhost:\d+$")
+            with urllib.request.urlopen(url + "/status.json", timeout=5) as response:
+                data = json.load(response)
+            self.assertEqual(data["run"]["state"], "running")
+            self.assertIn("resources", data)
+            self.assertGreater(data["resources"]["process"]["rss_bytes"], 0)
+            with urllib.request.urlopen(url, timeout=5) as response:
+                self.assertIn("<progress", response.read().decode())
+            stdout, stderr = process.communicate(timeout=20)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            data = json.loads((self.root / "status.json").read_text())
+            self.assertEqual(data["run"]["progress_percent"], 100)
+            self.assertGreater(data["resources"]["peak_rss_bytes"], 0)
+            self.assertGreaterEqual(len(data["resources"]["history"]), 2)
+            self.assertEqual(data["summarize"]["written"], 1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_missing_agent_setup_fails_without_unsafe_fallback(self) -> None:
+        transcript = self.transcript()
+        self.env["FAKE_MODE"] = "setup_failure"
+        result = self.run_cli("--step", "summarize")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot set up OpenCode agent", result.stdout)
+        self.assertFalse(self.summary_path(transcript).exists())
+        import json
+        info = json.loads((self.root / "status.json").read_text())["summarize"]
+        self.assertIn("Agent not found", info["errors"][0]["error"])
+
+    def test_direct_summarizer_installs_default_agent(self) -> None:
+        transcript = self.transcript()
+        result = subprocess.run(
+            [sys.executable, str(PROJECT / "summarizer.py"), "--quiet"],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.vault / ".opencode/agents/transcriber-summary.md").is_file())
+        self.assertTrue(self.summary_path(transcript).exists())
 
     def test_verbose_is_accepted_after_other_options_and_hides_prompt(self) -> None:
         self.transcript(body="PRIVATE_TRANSCRIPT_NEVER_LOG_THIS")
@@ -273,7 +335,7 @@ class CLITest(unittest.TestCase):
         result = self.run_cli("--step", "summarize", "--verbose", launcher=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("SUMMARY_MODEL=kit/alias.medium-local", result.stderr)
-        self.assertIn("--model kit/alias.medium-local", result.stdout)
+        self.assertIn("model=kit/alias.medium-local", result.stdout)
 
     def test_summary_model_cli_override_wins_over_environment(self) -> None:
         self.transcript()
@@ -281,7 +343,7 @@ class CLITest(unittest.TestCase):
                               "--summary-model", "kit/another-local-model", launcher=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("SUMMARY_MODEL=kit/another-local-model", result.stderr)
-        self.assertIn("--model kit/another-local-model", result.stdout)
+        self.assertIn("model=kit/another-local-model", result.stdout)
 
     def test_concurrent_summary_is_not_overwritten(self) -> None:
         transcript = self.transcript()

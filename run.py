@@ -23,66 +23,7 @@ from pathlib import Path
 
 from diagnostics import redact
 import status
-
-SUMMARY_AGENT_NAME = "transcriber-summary"
-
-# The vault agent for summary generation.  A deny-all base policy followed
-# by explicit allows: the agent may read the vault (and search the web,
-# including Zotero MCP tools) and may write only its own summary notes and
-# the vault's agents/ folder.  Everything else — shell, questions, edits
-# anywhere else, external directories — is denied, so `opencode run` never
-# waits for user input.
-AGENT_MD = f"""---
-description: Generates meeting summaries for transcript notes (unattended, mostly read-only)
-mode: all
-permissions:
-  - action: "*"
-    resource: "*"
-    effect: deny
-  - action: read
-    resource: "*"
-    effect: allow
-  - action: read
-    resource: "*.env*"
-    effect: deny
-  - action: glob
-    resource: "*"
-    effect: allow
-  - action: grep
-    resource: "*"
-    effect: allow
-  - action: edit
-    resource: "transcriptions/*"
-    effect: allow
-  - action: edit
-    resource: "agents/*"
-    effect: allow
-  - action: webfetch
-    resource: "*"
-    effect: allow
-  - action: websearch
-    resource: "*"
-    effect: allow
-  - action: "zotero_*"
-    resource: "*"
-    effect: allow
----
-
-You are the meeting-summary agent of this Obsidian vault.  The vault's
-AGENTS.md applies to you:
-
-- Everything except the summary notes you are currently producing and the
-  `agents/` folder is read-only.  Do not create, modify or delete any other
-  file, and do not work around this policy with shell commands.
-- You run unattended.  Never ask questions (no one will answer); decide
-  conservatively and document uncertainty in the summary instead.
-- Never invent facts, people, links or citations.  Say "I am not sure"
-  rather than guessing.
-
-Your concrete task arrives in the user message along with the transcript;
-it tells you what to output and where.  Keep vault pages, AGENTS.md rules
-and the transcript's language in mind.
-"""
+from summary_agent import AGENT_MD, NAME as SUMMARY_AGENT_NAME, ensure_agent
 
 # Table of contents for the transcriptions folder.  Bases files contain
 # only the view definition; Obsidian itself scans the file system and
@@ -118,18 +59,21 @@ def ensure_vault_files(env: dict[str, str]) -> list[str]:
     if not vault:
         return []
     created: list[str] = []
-    agents_dir = Path(vault).expanduser() / ".opencode" / "agents"
-    agents_dir.mkdir(parents=True, exist_ok=True)
-    agent_file = agents_dir / f"{SUMMARY_AGENT_NAME}.md"
-    if not agent_file.exists():
-        agent_file.write_text(AGENT_MD, encoding="utf-8")
+    agent_file = Path(vault).expanduser() / ".opencode" / "agents" / f"{SUMMARY_AGENT_NAME}.md"
+    existed = agent_file.exists()
+    ensure_agent(Path(vault).expanduser())
+    if not existed:
         created.append(str(agent_file))
     notes = env.get("TRANSCRIPTS_DIR")
     if notes:
         base_file = Path(notes).expanduser() / "Summaries.base"
-        if not base_file.exists():
-            base_file.write_text(BASE_MD, encoding="utf-8")
+        base_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with base_file.open("x", encoding="utf-8") as handle:
+                handle.write(BASE_MD)
             created.append(str(base_file))
+        except FileExistsError:
+            pass
     return created
 
 
@@ -194,30 +138,34 @@ def start_monitor(preferred_port: int) -> tuple | None:
     """
     import monitor
 
-    monitor.Handler.status_path = str(status.status_file())
-    for port in range(preferred_port, preferred_port + 20):
+    handler = type("RunMonitorHandler", (monitor.Handler,),
+                   {"status_path": str(status.status_file())})
+    if not 0 <= preferred_port <= 65535:
+        raise ValueError("monitor port must be between 0 and 65535")
+    for port in range(preferred_port, min(65536, preferred_port + 20)):
         try:
-            server = monitor.HTTPServer(("127.0.0.1", port), monitor.Handler)
+            server = monitor.HTTPServer(("127.0.0.1", port), handler)
         except OSError:
             continue
         thread = threading.Thread(target=server.serve_forever, daemon=True,
                                   name="monitor-http")
         thread.start()
-        return server, thread, port
+        return server, thread, server.server_address[1]
     return None
 
 
 def stop_monitor(server: tuple | None) -> None:
     if not server:
         return
-    monitor_server, _thread, _port = server
+    monitor_server, thread, _port = server
     monitor_server.shutdown()
     monitor_server.server_close()
+    thread.join(timeout=5)
 
 
 def show_status(raw: bool = False) -> int:
     """Display the monitoring status file (for --status)."""
-    data = status.read()
+    data = status.snapshot(status.read())
     if raw:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return 0
@@ -231,7 +179,13 @@ def show_status(raw: bool = False) -> int:
           f"started: {run.get('started', '?')}, "
           f"finished: {run.get('finished', '-')}, "
           f"exit: {run.get('exit', '-')})")
-    any_failed = False
+    from monitor import duration, memory, percent
+    print(f"progress: {percent(run.get('progress_percent'))}; "
+          f"elapsed: {duration(run.get('elapsed_seconds'))}; "
+          f"remaining (estimate): {duration(run.get('eta_seconds'))}")
+    any_failed = bool(run.get("error"))
+    if run.get("error"):
+        print(f"  ERROR: {run['error']}")
     for step in ("transcribe", "summarize"):
         info = data.get(step)
         if not isinstance(info, dict):
@@ -245,10 +199,30 @@ def show_status(raw: bool = False) -> int:
         if info.get("current"):
             line += f", current: {info['current']}"
         print(line + ")")
+        item = info.get("item") or {}
+        if item:
+            print(f"  {item.get('phase', '?')}: {percent(item.get('progress_percent'))}; "
+                  f"elapsed {duration(item.get('elapsed_seconds'))}; "
+                  f"remaining ≈ {duration(item.get('eta_seconds'))}")
+        if info.get("error"):
+            any_failed = True
+            print(f"  ERROR: {info['error']}")
+        for line in info.get("output_tail", []):
+            print(f"    {line}")
         for entry in info.get("errors", []):
             any_failed = True
             print(f"  ERROR {entry.get('item', '?')}: "
                   f"{entry.get('error', '?')}")
+    resources = data.get("resources", {})
+    if resources:
+        process = resources.get("process", {})
+        system = resources.get("system", {})
+        print(f"pipeline: CPU {percent(process.get('cpu_percent'))} (100% = one core), "
+              f"RAM {memory(process.get('rss_bytes'))} "
+              f"(peak {memory(resources.get('peak_rss_bytes'))})")
+        print(f"host: CPU {percent(system.get('cpu_percent'))}, "
+              f"RAM {memory(system.get('memory_used_bytes'))} / "
+              f"{memory(system.get('memory_total_bytes'))}")
     if any_failed:
         print("debug with: ./run.sh --verbose --step "
               f"{run.get('step', 'all')} --log-file /tmp/opencode/transcriber-debug.log")
@@ -281,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: cannot open log file: {exc}", file=sys.stderr)
         return 1
 
-    with log_context as log_file:
+    with log_context as log_file, contextlib.ExitStack() as cleanup:
         def emit(message: str, *, error: bool = False) -> None:
             message = redact(message)
             print(message, file=sys.stderr if error else sys.stdout, flush=True)
@@ -341,17 +315,29 @@ def main(argv: list[str] | None = None) -> int:
         monitor_server = None
         if not args.dry_run:
             status.run_started(args.step)
+            from telemetry import RuntimeTracker
+            tracker = RuntimeTracker().start()
+            cleanup.callback(tracker.close)
+            status.update({"run": {
+                "engine": args.engine or env.get("TRANSCRIBER_ENGINE", "local"),
+                "transcription_model": args.model or env.get("TRANSCRIBER_MODEL"),
+                "summary_model": env.get("SUMMARY_MODEL"),
+                "log_file": str(args.log_file) if args.log_file else None,
+            }})
             if not args.no_monitor:
-                preferred = (args.monitor_port
-                             or int(env.get("TRANSCRIBER_MONITOR_PORT", "8765")))
                 try:
+                    preferred = (args.monitor_port if args.monitor_port is not None
+                                 else int(env.get("TRANSCRIBER_MONITOR_PORT", "8765")))
                     monitor_server = start_monitor(preferred)
                 except Exception as exc:  # monitoring must never stop the run
                     emit(f"warning: monitor website not available: {exc}",
                          error=True)
                 if monitor_server:
-                    emit(f"monitor: http://localhost:{monitor_server[2]} "
-                         "(open in a browser; stops when the run finishes)")
+                    emit(f"http://localhost:{monitor_server[2]}")
+                    status.update({"run": {"monitor_url": f"http://localhost:{monitor_server[2]}"}})
+                    cleanup.callback(stop_monitor, monitor_server)
+                else:
+                    emit("warning: no free port for monitor website", error=True)
 
         exit_code = 0
         for name, options in steps:
@@ -359,16 +345,21 @@ def main(argv: list[str] | None = None) -> int:
             step_started = time.monotonic()
             debug(f"Starting {name}: {shlex.join(command)}")
             process = None
+            recent_output = []
+            step = "summarize" if name == "summarizer" else "transcribe"
             try:
                 process = subprocess.Popen(
                     command, cwd=project, env=env, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                     errors="replace", bufsize=1,
                 )
+                if not args.dry_run:
+                    status.update({"run": {"step": step, "child_pid": process.pid}})
                 assert process.stdout is not None
                 with process.stdout:
                     for line in process.stdout:
                         emit(line.rstrip("\n"))
+                        recent_output = (recent_output + [redact(line.rstrip("\n"))])[-30:]
                 code = process.wait()
             except (KeyboardInterrupt, OSError) as exc:
                 if process is not None and process.poll() is None:
@@ -383,6 +374,10 @@ def main(argv: list[str] | None = None) -> int:
                 emit(f"error: {name} {'interrupted' if isinstance(exc, KeyboardInterrupt) else str(exc)}",
                      error=True)
                 exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+                if not args.dry_run:
+                    message = "interrupted" if isinstance(exc, KeyboardInterrupt) else redact(str(exc))
+                    status.add_step_error(step, name, message)
+                    status.step_finished(step, ok=False, extra={"error": message})
                 break
             debug(f"{name} exited {code} after {time.monotonic() - step_started:.1f}s")
             if code:
@@ -391,10 +386,17 @@ def main(argv: list[str] | None = None) -> int:
                      f"{'summarize' if name == 'summarizer' else 'transcribe'}",
                      error=True)
                 exit_code = code if code > 0 else 128 - code
+                if not args.dry_run:
+                    info = status.read().get(step, {})
+                    if info.get("state") != "failed":
+                        status.step_finished(step, ok=False, extra={
+                            "error": f"{name} exited with code {code}",
+                            "output_tail": recent_output,
+                        })
+                    status.update({"run": {"error": f"{name} exited with code {code}"}})
                 break
         if not args.dry_run:
             status.run_finished(exit_code)
-        stop_monitor(monitor_server)
         debug(f"Finished in {time.monotonic() - started:.1f}s")
     return exit_code
 

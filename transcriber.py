@@ -433,7 +433,7 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
 
 
 def apply_diarization(path: str, segments: list[dict],
-                      enabled: bool) -> tuple[list[dict], int | None]:
+                      enabled: bool, progress=None) -> tuple[list[dict], int | None]:
     """Attach speaker labels to segments using the local diarization module.
 
     Returns the segments and the number of identified speakers (None when
@@ -448,7 +448,8 @@ def apply_diarization(path: str, segments: list[dict],
         LOG.warning("Diarization unavailable: %s", exc)
         return segments, None
     started = time.monotonic()
-    labeled = diarize.assign_speakers(path, segments)
+    labeled = (diarize.assign_speakers(path, segments, progress=progress)
+               if progress else diarize.assign_speakers(path, segments))
     count = diarize.count_speakers(labeled)
     if count:
         LOG.debug("Diarization: %s speaker(s) in %.1fs", count,
@@ -536,16 +537,24 @@ def split_text_over_speech(audio_path: str | Path,
 def transcribe(path: Path, model_name: str, language: str | None,
                timestamps: bool, engine: str,
                diarization: bool = True,
-               duration: float | None = None) -> tuple[str, str, str, int | None]:
+               duration: float | None = None,
+               progress=None) -> tuple[str, str, str, int | None]:
     """Transcribe an audio file.
 
     Returns (markdown text, detected language, speech model label,
     participant count or None).
     """
+    def report(phase, overall, fraction=None, **details):
+        if progress:
+            progress(phase, progress=overall, phase_progress=fraction, **details)
+
     if engine == "kit":
         import engine_kit  # deferred: local engine stays independent
 
         LOG.debug("Transcribing via KIT toolbox API: %s", path)
+        report("uploading / waiting for KIT", .02, engine=engine,
+               audio_seconds=duration, upload_bytes=path.stat().st_size
+               if path.is_file() else None)
         kit = engine_kit.transcribe_kit(str(path), language=language,
                                         duration=duration)
         segments = kit["segments"]
@@ -556,8 +565,10 @@ def transcribe(path: Path, model_name: str, language: str | None,
         # text over the locally detected speech regions so paragraphs, time
         # codes and diarization still work (approximate timing).
         if len(segments) <= 1:
+            report("reconstructing approximate timing", .78, timing="approximate")
             segments = split_text_over_speech(str(path), segments)
     else:
+        report("loading Whisper model", .02, engine=engine, model=model_name)
         from faster_whisper import WhisperModel  # deferred: slow import
 
         started = time.monotonic()
@@ -567,6 +578,7 @@ def transcribe(path: Path, model_name: str, language: str | None,
         LOG.debug("Whisper model loaded in %.1fs; transcribing %s (language=%s)",
                   time.monotonic() - started, path, language or "auto")
 
+        report("detecting language / speech", .04)
         raw_segments, info = model.transcribe(
             str(path), language=language, vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
@@ -574,13 +586,30 @@ def transcribe(path: Path, model_name: str, language: str | None,
         detected = info.language or "unknown"
         log(f"  detected language: {detected} "
             f"(probability {info.language_probability:.2f})")
-        segments = [{"start": seg.start, "end": seg.end, "text": seg.text}
-                    for seg in raw_segments]
+        segments = []
+        last_report = 0
+        audio_duration = duration or getattr(info, "duration", None)
+        for seg in raw_segments:
+            segments.append({"start": seg.start, "end": seg.end, "text": seg.text})
+            if time.monotonic() - last_report >= .5:
+                fraction = min(1, seg.end / audio_duration) if audio_duration else None
+                report("recognizing speech", .05 + .73 * (fraction or 0), fraction,
+                       audio_position_seconds=seg.end, audio_seconds=audio_duration,
+                       segments=len(segments))
+                last_report = time.monotonic()
         LOG.debug("Whisper finished: %s segments; %.1fs elapsed",
                   len(segments), time.monotonic() - started)
         label = f"local/{model_name}"
 
-    segments, participants = apply_diarization(str(path), segments, diarization)
+    def diarization_progress(phase, fraction, **details):
+        report(phase, .8 + .17 * fraction, fraction, **details)
+
+    report("diarization" if diarization else "formatting transcript", .8,
+           segments=len(segments), detected_language=detected, speech_model=label)
+    segments, participants = apply_diarization(
+        str(path), segments, diarization,
+        progress=diarization_progress if progress and diarization else None)
+    report("formatting transcript", .98, speakers=participants)
     return segments_to_markdown(segments, timestamps), detected, label, participants
 
 
@@ -731,6 +760,9 @@ def main(argv: list[str] | None = None) -> int:
                 LOG.debug("Found recording: %s (%s, %s bytes)", f, app, f.stat().st_size)
     recordings.sort(key=lambda item: item[0])
     if not recordings:
+        if not args.dry_run:
+            status.step_started("transcribe", {"total": 0})
+            status.step_finished("transcribe", ok=True)
         log("no audio files found in recordings folder(s)")
         result("transcripts: 0")
         return 0
@@ -766,14 +798,30 @@ def main(argv: list[str] | None = None) -> int:
     version_str = version()
     transcribed = 0
     failed = 0
-    status.step_started("transcribe", {"total": len(pending)})
+    status.step_started("transcribe", {
+        "total": len(pending), "engine": engine, "model": model_name,
+        "phase": "probing recording durations", "weight_unit": "audio seconds",
+    })
+    # Weight long recordings appropriately instead of treating a 10 s clip
+    # and a 2 h meeting as equal work. Metadata probes are cached for the loop.
+    metadata = {}
+    for f, _ in pending:
+        try:
+            metadata[f] = probe_metadata(f, tz)
+        except Exception:
+            pass  # report the error per file in the normal loop
+    weights = {f: max(1, metadata[f].duration or 1) if f in metadata else 1
+               for f, _ in pending}
+    status.update({"transcribe": {"total_weight": sum(weights.values()),
+                                  "phase": "processing recordings"}})
     for f, app in pending:
-        status.step_progress("transcribe", current=f.name, done=transcribed,
-                             total=len(pending))
+        status.item_started("transcribe", f.name, weight=weights[f],
+                            timing_key=f"transcribe:{engine}:{model_name}",
+                            input_bytes=f.stat().st_size, recorder=app)
         started = time.monotonic()
         log(f"transcribing: {f.name} ({app})")
         try:
-            meta = probe_metadata(f, tz)
+            meta = metadata.get(f) or probe_metadata(f, tz)
             if meta.duration is None:
                 LOG.warning("No duration detected for %s, using 0", f.name)
 
@@ -793,7 +841,11 @@ def main(argv: list[str] | None = None) -> int:
                 f, model_name, language, args.timestamps, engine,
                 diarization=not args.no_diarization
                 and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0",
-                duration=meta.duration)
+                duration=meta.duration,
+                progress=lambda phase, **fields: status.item_progress(
+                    "transcribe", phase, **fields))
+            status.item_progress("transcribe", "writing transcript", progress=.99,
+                                 output=str(dest_path), speakers=participants)
             note = build_note(
                 title=title,
                 body=body,
@@ -815,6 +867,7 @@ def main(argv: list[str] | None = None) -> int:
 
             notes[dest_path.name] = f.name
             transcribed += 1
+            status.item_finished("transcribe", ok=True, written=1)
             log(f"  wrote: {dest_path} ({time.monotonic() - started:.1f}s)")
         except KeyboardInterrupt:
             status.add_step_error("transcribe", f.name, "interrupted")
@@ -828,6 +881,7 @@ def main(argv: list[str] | None = None) -> int:
                       time.monotonic() - started, message, exc_info=VERBOSE)
             log(f"  failed: {f.name} ({message})")
             status.add_step_error("transcribe", f.name, message)
+            status.item_finished("transcribe", ok=False)
             continue
     status.step_finished("transcribe", ok=not failed,
                          extra={"total": len(pending), "done": transcribed,
@@ -836,8 +890,8 @@ def main(argv: list[str] | None = None) -> int:
         + (f", {failed} failed" if failed else ""))
     result(f"transcripts: {transcribed}")
     if failed:
-        err(f"{failed} transcription(s) failed; failed recordings are "
-            "retried on the next run")
+        LOG.error("%s transcription(s) failed; failed recordings are "
+                  "retried on the next run", failed)
     return 1 if failed else 0
 
 

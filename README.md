@@ -66,7 +66,7 @@ other configuration is needed.
 TRANSCRIBER_MODEL=large-v3 ./run.sh   # higher transcription quality
 ```
 
-By default the output is one `monitor: http://localhost:8765` line plus one
+By default the output is one `http://localhost:8765` line plus one
 `transcripts: N` and one `summaries: N` line. The monitor website runs for
 the duration of the run — open the URL in a browser to watch the progress
 live; it stops automatically when the run finishes. Warnings and errors are
@@ -166,7 +166,7 @@ pre-setting the variable before calling `run.sh`):
 | `SUMMARY_TIMEOUT`      | per-summary OpenCode timeout in seconds (default `900`)        |
 | `SUMMARY_AGENT`        | opencode agent id (default `transcriber-summary`; `0` = plain one-shot call without vault access) |
 | `SUMMARY_ZOTERO`       | `0` stops advertising the Zotero MCP tools to the agent        |
-| `TRANSCRIBER_STATUS_FILE` | monitoring status JSON path (default `/tmp/opencode/transcriber-status.json`) |
+| `TRANSCRIBER_STATUS_FILE` | monitoring status JSON path (default `/tmp/transcrber-status.json`) |
 | `OPENCODE_BIN`         | OpenCode executable (default `$HOME/.opencode/bin/opencode`)   |
 | `OPENCODE_WORKDIR`     | OpenCode scratch directory, outside the vault (default `/tmp/opencode`) |
 
@@ -313,16 +313,23 @@ so the agent can:
 - search/fetch the web sparingly and only for public facts (never transcript
   content).
 
-The agent follows the vault's `AGENTS.md` rules and runs fully unattended —
-it never asks questions and never edits anything except its own summary
-notes. `run.py` creates (once, exclusively, never rewritten) the agent
-configuration at `<vault>/.opencode/agents/transcriber-summary.md` with a
-deny-all permission policy plus explicit allows: read/glob/grep everywhere,
-edits only under `transcriptions/*` and `agents/*`, webfetch, websearch and
-the `zotero_*` MCP tools. Everything else (shell, questions, other edits)
-is auto-rejected. Set `SUMMARY_AGENT=0` to fall back to a plain one-shot
-call without any vault access, or point `SUMMARY_AGENT` at a different agent
-id.
+The agent follows the vault's `AGENTS.md` rules and runs fully unattended.
+It is read-only: the Python caller, not the agent, writes new summary notes.
+Both `run.py` and a direct `summarizer.py` invocation create the default agent
+configuration when missing at `<vault>/.opencode/agents/transcriber-summary.md`;
+existing customizations are never overwritten. The policy permits
+read/glob/grep, webfetch, websearch and `zotero_*` MCP tools; shell commands,
+questions, subagents and all file modifications are denied at the session
+level, including with an older customized agent.
+
+The script first creates an OpenCode V2 session with the vault location,
+agent and model explicitly selected, then runs that session. This avoids
+OpenCode 2.3 resolving `run --agent` against the home directory and failing
+with `Agent not found`. JSON events supply assistant text separately from
+tool output, and publish model-step/token counters to the monitor.
+Agent setup errors fail visibly; there is no silent unrestricted fallback.
+Set `SUMMARY_AGENT=0` to explicitly request a plain one-shot call without
+vault context, or point `SUMMARY_AGENT` at a different configured agent ID.
 
 The prompt asks for a short, precise summary in the transcript's language,
 adapting this outline to the content (sections are dropped when they do not
@@ -413,13 +420,13 @@ Manual edits to any note are therefore safe between runs.
 ## Monitoring
 
 The monitoring website starts **automatically with every run** (the first
-output line is its URL, e.g. `monitor: http://localhost:8765`) and stops when
+output line is just its URL, e.g. `http://localhost:8765`) and stops when
 the run finishes — just open the URL in a browser while the script is
 running. It can also be served standalone, and the status is available on the
 command line.
 
 (a) **Status file + command.** Every run merges progress into a small JSON
-status file (`status.py`; default `/tmp/opencode/transcriber-status.json`,
+status file (`status.py`; default `/tmp/transcrber-status.json`,
 override with `TRANSCRIBER_STATUS_FILE`). Writes are atomic and lock-protected
 so the concurrent transcriber and summarizer processes cannot corrupt it. It
 records the run state, and for each step how many files are done/total, which
@@ -434,11 +441,37 @@ run).
 ./run.sh --status --status-json   # the raw JSON
 ```
 
-(b) **Tiny local website.** The same data at `http://localhost:8765` — a small
-dependency-free HTML overview (auto-refreshing) showing run/step progress and
-all errors in a red box, plus the raw JSON at `/status.json`. Read-only,
-localhost only, and it works even before the first run. Serve it standalone
-with `./run.sh --monitor [--port N]` or `uv run monitor.py [--port N]`.
+(b) **Live dashboard.** The same data at `http://localhost:8765`, refreshed
+every two seconds without reloading the page:
+
+- overall, per-step and current-file progress bars;
+- current phase (model loading, recognition, speech detection, speaker
+  embeddings/clustering, summary-agent wait, note writing), elapsed time,
+  estimated remaining time, engine/model, audio position, segment/window
+  counts, speaker count, and summary-agent session/step/token information;
+- input files processed separately from notes written (one transcript may
+  produce several meeting summaries), recent file results, and full recorded
+  error messages / fatal subprocess diagnostics;
+- CPU and resident RAM for the runner **and its descendant processes**, plus
+  Linux/WSL host CPU and available/used RAM, peaks, and a rolling usage history.
+  Pipeline CPU uses **100% per busy core**, so it may exceed 100%; its bar is
+  normalized to all logical cores. RAM sums RSS (shared pages may be counted
+  more than once). Remote inference and the shared OpenCode service are not
+  part of the process tree; host metrics include local background workloads.
+
+Queue progress is weighted by recording duration / transcript size rather
+than just file count. Local Whisper reports decoded audio position;
+diarization reports embedding-window progress. KIT and model servers expose
+no percentage, so their current-file bars remain indeterminate until timing
+history is available. Successful files teach per-engine/model timing estimates
+for later files/runs. ETAs are explicitly approximate; unknown estimates are
+shown as unknown, not fabricated. Each new run clears stale errors and resource
+samples, retaining only timing history. Metrics continue updating with
+`--no-monitor`.
+
+Read-only and localhost only; no external dashboard dependencies. Raw JSON
+is available at `/status.json`. Serve it standalone with
+`./run.sh --monitor [--port N]` or `uv run monitor.py [--port N]`.
 
 ## Zotero
 
@@ -523,6 +556,8 @@ Practical options for this workflow, roughly from least to most intrusive:
 | `diagnostics.py` | shared logging and credential redaction              |
 | `transcriber.py` | recordings → transcript notes (local Whisper or KIT API) |
 | `engine_kit.py`  | KIT KI-Toolbox transcription API client (stdlib only) |
+| `summary_agent.py` | exclusive default summary-agent setup |
+| `telemetry.py` | Linux process-tree and host CPU/RAM sampling |
 | `diarize.py`     | speaker diarization (VAD + embeddings + clustering)  |
 | `summarizer.py`  | transcript notes → AI summaries via a restricted vault agent |
 | `status.py`      | shared monitoring status file (atomic, locked)       |

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import logging
 import math
 import os
@@ -44,6 +45,7 @@ from pathlib import Path
 
 from diagnostics import configure, redact
 import status
+from summary_agent import ensure_agent
 
 TRANSCRIPT_PREFIX = "Transcript from "
 SUMMARY_PREFIX = "Summary from "
@@ -336,6 +338,47 @@ def tool_error_output(stdout: str, stderr: str) -> str:
     return "\n".join(parts) or "No output from OpenCode"
 
 
+def parse_opencode_events(raw: str) -> str:
+    """Extract assistant text, not tool output; publish only counters/tool names."""
+    texts = []
+    steps = 0
+    tokens = {"input": 0, "output": 0, "reasoning": 0}
+    last_tool = None
+    structured = False
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # partial line during a heartbeat, or a legacy CLI banner
+        if not isinstance(event, dict):
+            continue
+        if event.get("error"):
+            raise RuntimeError("OpenCode: " + redact(json.dumps(event["error"])))
+        kind = event.get("type")
+        if not kind:
+            continue
+        structured = True
+        part = event.get("part") or {}
+        if kind == "error":
+            raise RuntimeError("OpenCode reported an error: " + redact(str(event.get("message", "unknown error"))))
+        if kind == "text":
+            texts.append(part.get("text", ""))
+        elif kind == "step_start":
+            # Earlier turns may contain commentary before a tool call. Only
+            # the final assistant turn is the summary, not those preambles.
+            texts = []
+        elif kind == "step_finish":
+            steps += 1
+            for key in tokens:
+                tokens[key] += (part.get("tokens") or {}).get(key, 0)
+        elif kind == "tool_use":
+            last_tool = part.get("tool")
+    status.item_progress("summarize", "summary agent running", progress=.08,
+                         model_steps=steps, tokens=tokens, last_tool=last_tool)
+    # Plain text is retained for compatible older clients/test executables.
+    return "\n\n".join(texts) if structured else raw
+
+
 def call_opencode(prompt: str, model: str, *, agent: str | None = None,
                   cwd: Path | None = None) -> str:
     binary = os.environ.get("OPENCODE_BIN") or "opencode"
@@ -359,7 +402,48 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
         cwd = workdir
     command = [executable, "run", "--model", model]
     if agent:
-        command += ["--agent", agent]
+        # OpenCode 2.3's `run --agent` resolves the agent against its default
+        # (home) location, even with cwd=vault. Bind the location and agent
+        # at session creation, then resume that exact session instead.
+        if agent == DEFAULT_AGENT:
+            ensure_agent(cwd)
+        provider, separator, model_id = model.partition("/")
+        if not separator:
+            raise RuntimeError("SUMMARY_MODEL must use provider/model syntax")
+        model_id, _, variant = model_id.partition("#")
+        model_ref = {"providerID": provider, "id": model_id}
+        if variant:
+            model_ref["variant"] = variant
+        payload = {
+            "location": {"directory": str(cwd.resolve())},
+            "agent": agent, "model": model_ref,
+            "title": "Transcriber summary",
+            # Enforce read-only behavior even for an older/user-edited agent.
+            "permissions": [
+                {"action": action, "resource": "*", "effect": "deny"}
+                for action in ("edit", "shell", "question", "subagent")
+            ],
+        }
+        created = subprocess.run(
+            [executable, "api", "post", "/api/session", "--data",
+             json.dumps(payload)], cwd=str(cwd), capture_output=True,
+            text=True, timeout=min(timeout, 30),
+        )
+        if created.returncode:
+            raise RuntimeError(
+                f"Cannot set up OpenCode agent {agent!r} in {cwd}:\n"
+                + tool_error_output(created.stdout, created.stderr))
+        try:
+            session_id = json.loads(created.stdout)["data"]["id"]
+            if not re.fullmatch(r"ses[a-zA-Z0-9_-]+", session_id):
+                raise ValueError("invalid session id")
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError("OpenCode session setup returned no valid session ID") from None
+        command = [executable, "run", "--session", session_id]
+        status.item_progress("summarize", "starting summary agent", progress=.05,
+                             session_id=session_id, agent=agent,
+                             working_directory=str(cwd), model=model)
+    command += ["--format", "json"]
     LOG.debug("OpenCode command: %s (prompt supplied on stdin)", shlex.join(command))
     LOG.debug("OpenCode cwd=%s; timeout=%ss; prompt=%s UTF-8 bytes",
               cwd, timeout, len(prompt.encode("utf-8")))
@@ -371,6 +455,9 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
         command, cwd=str(cwd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     )
+    status.item_progress("summarize", "waiting for summary model", progress=.08,
+                         process_pid=process.pid, timeout_seconds=timeout,
+                         model=model, agent=agent)
     first = True
     stderr_seen = 0
     try:
@@ -391,6 +478,10 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
                 break
             except subprocess.TimeoutExpired as exc:
                 first = False
+                partial_stdout = exc.stdout or b""
+                if isinstance(partial_stdout, bytes):
+                    partial_stdout = partial_stdout.decode("utf-8", errors="replace")
+                parse_opencode_events(partial_stdout)
                 partial = exc.stderr or b""
                 if isinstance(partial, bytes):
                     partial = partial.decode("utf-8", errors="replace")
@@ -413,7 +504,7 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
         # Some CLI/provider errors are printed to stdout instead of stderr.
         detail = tool_error_output(stdout, stderr)
         raise RuntimeError(f"OpenCode exited with {process.returncode}:\n{detail}")
-    output = clean_output(stdout)
+    output = clean_output(parse_opencode_events(stdout))
     if not output.strip():
         detail = tool_error_output(output, stderr)
         raise RuntimeError("OpenCode returned no summary. "
@@ -581,12 +672,6 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
 
     agent = None if os.environ.get("SUMMARY_AGENT", DEFAULT_AGENT) == "0" \
         else os.environ.get("SUMMARY_AGENT", DEFAULT_AGENT)
-    agent_file = vault / ".opencode" / "agents" / f"{agent}.md" if agent else None
-    if agent and not agent_file.is_file():
-        LOG.warning("Agent config %s not found; falling back to a plain one-shot "
-                    "call WITHOUT vault permissions (create it with run.sh)",
-                    agent_file)
-        agent = None
     cwd = vault if agent else None
     zotero = os.environ.get("SUMMARY_ZOTERO", "1") != "0"
 
@@ -616,9 +701,15 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
         result(f"summaries: {len(pending)} (dry run)")
         return 0
     if not pending:
+        status.step_started("summarize", {"total": 0})
+        status.step_finished("summarize", ok=True)
         result("summaries: 0")
         return 0
 
+    status.step_started("summarize", {
+        "total": len(pending), "model": model, "agent": agent,
+        "phase": "reading vault page names", "weight_unit": "transcript characters",
+    })
     vault_pages = list_vault_pages(vault)
     log(f"vault context: {len(vault_pages)} page names")
 
@@ -639,12 +730,18 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
     version_str = transcriber_version()
     taken = set(p.name for p in transcripts_dir.glob("*.md"))
     done = 0
+    processed = 0
     failed = 0
-    status.step_started("summarize", {"total": len(pending)})
+    weights = {t: max(1, t.stat().st_size) for t in pending}
+    status.update({"summarize": {"total_weight": sum(weights.values()),
+                                 "vault_pages": len(vault_pages),
+                                 "phase": "processing transcripts",
+                                 "weight_unit": "transcript bytes"}})
     for t in pending:
-        status.step_progress("summarize", current=t.name, done=done,
-                             total=len(pending))
+        status.item_started("summarize", t.name, weight=weights[t],
+                            timing_key=f"summarize:{model}")
         started = time.monotonic()
+        written_before = done
         log(f"summarizing: {t.name}")
         try:
             meta, body = split_frontmatter(t.read_text(encoding="utf-8"))
@@ -653,6 +750,7 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
             output = call_opencode(
                 build_prompt(vault_pages, body, meta, zotero=zotero),
                 model, agent=agent, cwd=cwd)
+            status.item_progress("summarize", "validating summary", progress=.95)
             meetings = parse_meetings(clean_output(output))
             problem = validate_meetings(meetings)
             if problem:
@@ -686,6 +784,8 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
                 dest_path = free_variant(transcripts_dir,
                                          sanitize_filename(stem), taken)
                 LOG.debug("Summary destination: %s", dest_path)
+                status.item_progress("summarize", "writing summary", progress=.98,
+                                     output=str(dest_path), meetings=len(meetings))
                 # Exclusive creation prevents a concurrent run or a manual
                 # note appearing during generation from being overwritten.
                 try:
@@ -696,19 +796,22 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
                     continue
                 done += 1
                 log(f"  wrote: {dest_path.name} ({time.monotonic() - started:.1f}s)")
+            processed += 1
+            status.item_finished("summarize", ok=True, written=done - written_before)
         except Exception as exc:
             failed += 1
             message = redact(str(exc) or exc.__class__.__name__)
             LOG.error("Error summarizing %s after %.1fs: %s", t.name,
                       time.monotonic() - started, message, exc_info=VERBOSE)
             status.add_step_error("summarize", t.name, message)
+            status.item_finished("summarize", ok=False, written=done - written_before)
             continue
     log(f"done: {done} summary note(s) written")
     result(f"summaries: {done}")
     if failed:
         err(f"{failed} summary generation(s) failed; missing summaries can be retried next run")
     status.step_finished("summarize", ok=not failed,
-                         extra={"done": done, "total": len(pending),
+                         extra={"done": processed, "written": done, "total": len(pending),
                                 "failed": failed})
     return 1 if failed else 0
 

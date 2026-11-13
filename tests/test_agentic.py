@@ -14,10 +14,18 @@ PROJECT = Path(__file__).resolve().parents[1]
 # Fake opencode: records its arguments, prints a configurable response and
 # rejects prompts not sent on stdin.
 FAKE_OPENCODE = r'''
-import os, sys
+import json, os, sys
 from pathlib import Path
 if "--version" in sys.argv:
     print("opencode-test 1.0")
+    sys.exit(0)
+if sys.argv[1:4] == ["api", "post", "/api/session"]:
+    data = json.loads(sys.argv[sys.argv.index("--data") + 1])
+    assert data["location"]["directory"] == str(Path.cwd())
+    assert Path(".opencode/agents/transcriber-summary.md").is_file()
+    assert data["permissions"][0] == {"action": "edit", "resource": "*", "effect": "deny"}
+    Path(os.environ["FAKE_ARGS"] + "-setup").write_text(json.dumps(data))
+    print(json.dumps({"data": {"id": "ses_fixture_summary"}}))
     sys.exit(0)
 prompt = sys.stdin.read()
 Path(os.environ["FAKE_ARGS"]).write_text(" ".join(sys.argv[1:]) + f"\nstdin={len(prompt)}")
@@ -54,6 +62,7 @@ class AgenticTest(unittest.TestCase):
             "SUMMARY_MODEL": "kit/fake", "SUMMARY_TIMEOUT": "20",
             "OPENCODE_BIN": str(self.fake), "OPENCODE_WORKDIR": str(self.root / "w"),
             "FAKE_ARGS": str(self.args_file), "FAKE_OUTPUT": str(self.output_file),
+            "TRANSCRIBER_STATUS_FILE": str(self.root / "status.json"),
         }
 
     def transcript(self, start: str = "17:50", end: str = "17:51") -> Path:
@@ -86,12 +95,26 @@ class AgenticTest(unittest.TestCase):
         text = agent_file.read_text(encoding="utf-8")
         self.assertIn("effect: deny", text)
         self.assertIn("zotero_*", text)
-        self.assertIn('resource: "transcriptions/*"', text)
+        self.assertNotIn("action: edit", text)
         self.assertTrue((self.notes / "Summaries.base").is_file())
         argv = self.args_file.read_text(encoding="utf-8")
-        self.assertIn("--agent transcriber-summary", argv)
+        self.assertIn("--session ses_fixture_summary", argv)
+        import json
+        setup = json.loads(Path(str(self.args_file) + "-setup").read_text())
+        self.assertEqual(setup["agent"], "transcriber-summary")
+        self.assertEqual(setup["location"]["directory"], str(self.vault))
         # The agent runs with the vault as working directory.
         self.assertIn(str(self.vault), result.stderr)
+
+    def test_customized_agent_is_preserved(self) -> None:
+        self.transcript()
+        path = self.vault / ".opencode/agents/transcriber-summary.md"
+        path.parent.mkdir(parents=True)
+        original = "---\nmode: all\n---\nUser instructions. Do not replace.\n"
+        path.write_text(original)
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(path.read_text(), original)
 
     def test_single_summary_carries_times_and_version(self) -> None:
         self.transcript()

@@ -12,7 +12,7 @@
 # configuration and environment. Use --help for options, --verbose for
 # diagnostics, --status for the last run's monitoring status, --monitor to
 # serve the status as a tiny local website, or no flags for the two Obsidian
-# balloon count lines.
+# balloon count lines plus the bare monitoring URL.
 set -e
 cd "$(dirname "$0")"
 

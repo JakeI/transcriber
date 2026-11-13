@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Tiny local website showing the transcriber monitoring status.
-
-Serves two pages from the status file (written by status.py during runs):
-
-- `/`          a small HTML overview (auto-refreshing, no dependencies)
-- `/status.json` the raw JSON, for scripts
-
-`run.py` starts this website automatically for the duration of a run
-(unless `--no-monitor`); `./run.sh --monitor [--port N]` or
-`python monitor.py [--port N]` serve it standalone.
-"""
+"""Local progress dashboard. Also usable separately with ./run.sh --monitor."""
 
 from __future__ import annotations
 
@@ -17,143 +7,277 @@ import argparse
 import html
 import json
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as HTTPServer
+from pathlib import Path
 
 import status
 
-PAGE = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>Transcriber status</title>
-<meta http-equiv="refresh" content="10">
-<style>
-  body {{ font-family: system-ui, sans-serif; margin: 1.5rem; color: #222; }}
-  h1 {{ font-size: 1.4rem; }}
-  h2 {{ font-size: 1.05rem; margin-bottom: .2rem; }}
-  table {{ border-collapse: collapse; margin-bottom: 1rem; }}
-  td, th {{ border: 1px solid #bbb; padding: .3rem .7rem; text-align: left; }}
-  code {{ background: #f4f4f4; padding: .1rem .3rem; }}
-  .running {{ color: #1a7f37; font-weight: bold; }}
-  .failed  {{ color: #c0392b; font-weight: bold; }}
-  .pending, .done {{ color: #555; }}
-  .errors {{ border-left: 4px solid #c0392b; background: #fdeceb;
-            padding: .5rem .8rem; margin: .5rem 0; }}
-  .errors pre {{ white-space: pre-wrap; margin: .2rem 0; font-size: .9em; }}
-  .hint {{ color: #555; }}
-</style>
-</head>
-<body>
-<h1>Transcriber status</h1>
-<p>Last update: <code>{updated}</code> &middot; status file:
-<code>{path}</code></p>
-{run_section}
-{steps}
-{errors}
-<p>Raw data: <a href="/status.json">/status.json</a> &middot;
-page refreshes every 10&nbsp;s.</p>
-</body>
-</html>
+STYLE = """
+:root{color-scheme:light dark;--bg:#f3f5f9;--card:#fff;--ink:#1e293b;--muted:#58677c;--line:#dce2ec;--accent:#2563eb}
+*{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:24px}
+main{max-width:1120px;margin:auto}h1{font-size:24px;margin:0}h2{font-size:18px;margin:0 0 12px}h3{font-size:15px;margin:16px 0 6px}
+p{margin:8px 0}.muted,small,dt{color:var(--muted)}header,.row{display:flex;justify-content:space-between;gap:16px;align-items:center}
+header{margin-bottom:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px;margin:16px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;min-width:0;margin-bottom:16px}
+.grid .card{margin:0}.metric{font-size:28px;font-weight:650}.badge{border:1px solid var(--line);padding:4px 10px;border-radius:20px;font-size:13px}
+.running{color:#1d4ed8}.failed,.error{color:#b91c1c}.done,.finished{color:#15803d}
+progress{width:100%;height:16px;accent-color:var(--accent);margin:10px 0 4px}
+.file{font-weight:600;overflow-wrap:anywhere}code,pre{font-size:13px;overflow-wrap:anywhere}pre{white-space:pre-wrap}
+.errors{border-color:#e9a3a3;background:#fff3f3}.errors pre{color:#8d1616;max-height:300px;overflow:auto}
+dl{display:grid;grid-template-columns:auto 1fr;gap:5px 16px;font-size:13px}dd{margin:0;overflow-wrap:anywhere}
+.spark{width:100%;height:46px;display:block;margin:8px 0}.spark polyline{fill:none;stroke:var(--accent);stroke-width:2}
+table{border-collapse:collapse;width:100%;font-size:13px}td,th{text-align:left;padding:8px 4px;border-bottom:1px solid var(--line)}
+td:first-child{overflow-wrap:anywhere}.scroll{overflow:auto}a{color:var(--accent)}footer{font-size:12px;color:var(--muted)}
+#connection:empty{display:none}#connection{padding:12px;border:1px solid #e9a3a3;margin-bottom:12px}
+@media(prefers-color-scheme:dark){:root{--bg:#111827;--card:#1b2535;--ink:#e2e8f0;--muted:#a5b4ca;--line:#344157;--accent:#60a5fa}
+.errors{background:#351d25}.errors pre,.failed,.error{color:#fda4af}.running{color:#93c5fd}.done,.finished{color:#86efac}}
+@media(max-width:600px){body{padding:12px}.card{padding:14px}header{align-items:flex-start}}
 """
 
-ROW = ("<tr><td>{name}</td><td class=\"{cls}\">{state}</td>"
-       "<td>{progress}</td><td>{current}</td></tr>")
+SCRIPT = """
+async function refresh() {
+  try {
+    const r = await fetch('/view', {cache:'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    const view = await r.text();
+    document.getElementById('dashboard').innerHTML = view;
+    document.getElementById('connection').textContent = '';
+  } catch (_) {
+    document.getElementById('connection').textContent =
+      'Connection lost. The runner may have finished; last received status remains below. Use ./run.sh --status or start ./run.sh --monitor to view the final result.';
+  }
+}
+setInterval(refresh, 2000);
+"""
 
-ERROR_BOX = """<h2>Errors</h2>
-<div class="errors">
-{entries}
-</div>
-<p class="hint">Debug with: <code>{hint}</code></p>"""
+
+def esc(value) -> str:
+    return html.escape(str(value if value is not None else "—"))
 
 
-def _cls(state: str) -> str:
-    return {"running": "running", "failed": "failed"}.get(state, "pending")
+def duration(value) -> str:
+    if value is None:
+        return "not yet known"
+    seconds = max(0, int(value))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}h {minutes:02d}m {seconds:02d}s" if hours else f"{minutes}m {seconds:02d}s"
+
+
+def memory(value) -> str:
+    if value is None:
+        return "—"
+    return f"{value / 1024**3:.2f} GiB" if value >= 1024**3 else f"{value / 1024**2:.0f} MiB"
+
+
+def percent(value, unknown: str = "not yet known") -> str:
+    return f"{float(value):.1f}%" if value is not None else unknown
+
+
+def bar(value, label: str) -> str:
+    attr = f' value="{max(0, min(100, float(value))):.1f}"' if value is not None else ""
+    return f'<progress max="100"{attr} aria-label="{esc(label)}"></progress>'
+
+
+def sparkline(history: list[dict], key: str, label: str) -> str:
+    values = [point[key] for point in history if isinstance(point.get(key), (float, int))]
+    if len(values) < 2:
+        return '<p class="muted"><small>Collecting usage history…</small></p>'
+    ceiling = max(max(values), 1)
+    points = " ".join(f"{i * 300 / (len(values)-1):.1f},{44 - value / ceiling * 40:.1f}"
+                      for i, value in enumerate(values))
+    return (f'<svg class="spark" viewBox="0 0 300 48" preserveAspectRatio="none" '
+            f'role="img" aria-label="{esc(label)}"><polyline points="{points}"/></svg>')
+
+
+def details(entries) -> str:
+    return "<dl>" + "".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>"
+                            for k, v in entries if v is not None) + "</dl>"
+
+
+def render_view(data: dict) -> str:
+    data = status.snapshot(data)
+    run = data.get("run", {})
+    state = run.get("state", "no run recorded yet")
+    sections = [
+        f'<header><div><h1>Transcriber status</h1><p class="muted">'
+        f'{esc(run.get("host", "Local pipeline"))} · {esc(run.get("step", "idle"))}'
+        f'</p></div><span class="badge {esc(state)}">{esc(state)}</span></header>'
+    ]
+    if state == "running" and data.get("heartbeat_at") and time.time() - data["heartbeat_at"] > 10:
+        sections.append('<p class="error">No recent heartbeat — the run may have stopped unexpectedly.</p>')
+    sections.append(
+        '<section class="card"><div class="row"><h2>Overall progress</h2>'
+        f'<strong>{percent(run.get("progress_percent"))}</strong></div>'
+        + bar(run.get("progress_percent"), "Overall progress")
+        + '<p class="muted"><small>Steps are equally weighted; transcription uses audio duration, '
+        'summaries use transcript size. Estimates are not guarantees.</small></p>'
+        + f'<p>Elapsed <strong>{duration(run.get("elapsed_seconds"))}</strong> · '
+        f'remaining ≈ <strong>{duration(run.get("eta_seconds"))}</strong></p>'
+        '<details><summary>Run details</summary>'
+        + details([("Started", run.get("started")), ("Finished", run.get("finished")),
+                   ("Transcription", " / ".join(str(run.get(k) or "—") for k in ("engine", "transcription_model"))),
+                   ("Summary model", run.get("summary_model")),
+                   ("Runner PID / child PID", f'{run.get("pid", "—")} / {run.get("child_pid", "—")}'),
+                   ("Log file", run.get("log_file")), ("Exit code", run.get("exit"))])
+        + '</details></section>')
+    resource_position = len(sections)
+    for step in run.get("steps", ["transcribe", "summarize"]):
+        info = data.get(step)
+        if not isinstance(info, dict):
+            continue
+        completed = info.get("completed", info.get("done", 0) + info.get("failed", 0))
+        sections.append(
+            f'<section class="card"><div class="row"><h2>{esc(step.title())}</h2>'
+            f'<span class="badge {esc(info.get("state"))}">{esc(info.get("state"))}</span></div>'
+            + bar(info.get("progress_percent"), f"{step} queue progress")
+            + f'<p>{esc(completed)} / {esc(info.get("total"))} inputs processed · '
+            f'{esc(info.get("written", info.get("done", 0)))} notes written · '
+            f'<span class="{"failed" if info.get("failed") else ""}">{info.get("failed", 0)} failed</span>'
+            f' · {percent(info.get("progress_percent"))}</p>'
+            f'<p class="muted">Elapsed {duration(info.get("elapsed_seconds"))} · '
+            f'remaining ≈ {duration(info.get("eta_seconds"))}</p>')
+        item = info.get("item") or {}
+        if item:
+            measured = item.get("phase_progress")
+            learned = "previous successful" in item.get("estimate_basis", "")
+            current_progress = item.get("progress_percent") if learned or measured is not None else None
+            sections.append(
+                f'<h3 class="file">{esc(item["name"])}</h3>'
+                f'<p>{esc(item.get("phase"))}</p>'
+                + bar(current_progress, "Current file progress")
+                + details([
+                    ("File progress", percent(current_progress) if current_progress is not None
+                     else "waiting — server/model has no progress counter"),
+                    ("File elapsed", duration(item.get("elapsed_seconds"))),
+                    ("Phase elapsed", duration(item.get("phase_elapsed_seconds"))),
+                    ("File remaining (estimated)", duration(item.get("eta_seconds"))),
+                    ("Estimate basis", item.get("estimate_basis")),
+                    ("Audio position", f'{duration(item.get("audio_position_seconds"))} / '
+                     f'{duration(item.get("audio_seconds"))}' if item.get("audio_seconds") else None),
+                    ("Segments", item.get("segments")),
+                    ("Speaker windows", f'{item.get("windows_done", 0)} / {item["windows_total"]}'
+                     if item.get("windows_total") is not None else None),
+                    ("Speakers", item.get("speakers")), ("Timing", item.get("timing")),
+                    ("Language", item.get("detected_language")),
+                    ("OpenCode session", item.get("session_id")),
+                    ("Model steps", item.get("model_steps")),
+                    ("Tokens (input / output)", f'{item["tokens"].get("input", 0)} / '
+                     f'{item["tokens"].get("output", 0)}' if item.get("tokens") else None),
+                    ("Last tool", item.get("last_tool")),
+                    ("Agent", item.get("agent")), ("Output", item.get("output")),
+                ]))
+        elif info.get("current"):
+            sections.append(f'<p class="file">{esc(info["current"])}</p>')
+        elif info.get("phase") and info.get("state") == "running":
+            sections.append(f'<p>{esc(info["phase"])}</p>')
+        if info.get("items"):
+            sections.append('<details><summary>Recent files</summary><div class="scroll"><table>'
+                            '<tr><th>Input</th><th>State</th><th>Time</th><th>Notes</th></tr>')
+            for entry in reversed(info["items"][-20:]):
+                sections.append(f'<tr><td>{esc(entry["name"])}</td><td>{esc(entry["state"])}</td>'
+                                f'<td>{duration(entry.get("elapsed_seconds"))}</td>'
+                                f'<td>{entry.get("written", 0)}</td></tr>')
+            sections.append('</table></div></details>')
+        sections.append('</section>')
+    resources = data.get("resources", {})
+    process = resources.get("process", {})
+    system = resources.get("system", {})
+    history = resources.get("history", [])
+    sections.insert(resource_position,
+        '<h2>CPU &amp; RAM</h2><div class="grid"><section class="card"><h3>Pipeline CPU</h3>'
+        f'<div class="metric">{percent(process.get("cpu_percent"))}</div>'
+        + bar(process.get("cpu_capacity_percent"), "Pipeline CPU capacity")
+        + f'<p class="muted">100% = one core · {resources.get("cpu_count", "—")} logical cores</p>'
+        + sparkline(history, "cpu_percent", "Recent pipeline CPU usage")
+        + f'<small>Peak {percent(resources.get("peak_cpu_percent"))} · '
+        f'{process.get("process_count", "—")} processes · {process.get("threads", "—")} threads</small></section>'
+        '<section class="card"><h3>Pipeline RAM</h3>'
+        f'<div class="metric">{memory(process.get("rss_bytes"))}</div>'
+        + bar(process.get("memory_percent"), "Pipeline share of system RAM")
+        + sparkline(history, "rss_bytes", "Recent pipeline RAM usage")
+        + f'<small>Peak {memory(resources.get("peak_rss_bytes"))} · summed resident memory</small></section>'
+        '<section class="card"><h3>Linux / WSL host</h3>'
+        f'<p>CPU <strong>{percent(system.get("cpu_percent"))}</strong></p>'
+        + bar(system.get("cpu_percent"), "Host CPU usage")
+        + f'<p>RAM <strong>{memory(system.get("memory_used_bytes"))} / '
+        f'{memory(system.get("memory_total_bytes"))}</strong></p>'
+        + bar(system.get("memory_percent"), "Host RAM usage")
+        + f'<small>Available {memory(system.get("memory_available_bytes"))}</small></section></div>'
+        f'<p class="muted"><small>{esc(resources.get("scope", "Resource samples appear while the runner is active."))}</small></p>')
+    errors = []
+    if run.get("error"):
+        errors.append(f'<p>{esc(run["error"])}</p>')
+    for step in ("transcribe", "summarize"):
+        info = data.get(step, {})
+        if info.get("error"):
+            errors.append(f'<p><strong>{step}</strong></p><pre>{esc(info["error"])}</pre>')
+        for entry in info.get("errors", []):
+            errors.append(f'<p><strong>{step}: {esc(entry.get("item"))}</strong> '
+                          f'<small>{esc(entry.get("time"))}</small></p><pre>{esc(entry.get("error"))}</pre>')
+        if info.get("output_tail"):
+            errors.append(f'<pre>{esc(chr(10).join(info["output_tail"]))}</pre>')
+    if errors:
+        sections.append('<section class="card errors"><h2>Errors / diagnostics</h2>'
+                        + "".join(errors)
+                        + '<p>Debug: <code>./run.sh --verbose --log-file /tmp/opencode/transcriber-debug.log</code></p></section>')
+    sections.append(f'<footer>Updated {esc(data.get("updated"))} · refreshes every 2 s · '
+                    '<a href="/status.json">status.json</a></footer>')
+    return "".join(sections)
 
 
 def render_html(data: dict, path: str) -> str:
-    run = data.get("run", {}) if isinstance(data, dict) else {}
-    state = str(run.get("state", "no run recorded yet"))
-    run_rows = [ROW.format(
-        name="run", cls=_cls(state), state=html.escape(state),
-        progress=html.escape(
-            f"step: {run.get('step', '-')}, exit: {run.get('exit', '-')}"),
-        current=html.escape(
-            f"started: {run.get('started', '-')}"
-            f"{', finished: ' + str(run['finished']) if run.get('finished') else ''}"))]
-    sections = [
-        "<h2>Run</h2><table><tr><th>Part</th><th>State</th>"
-        "<th>Progress</th><th>Times</th></tr>" + "\n".join(run_rows) +
-        "</table>"]
-    step_sections: list[str] = []
-    error_entries: list[str] = []
-    for step in ("transcribe", "summarize"):
-        info = data.get(step) if isinstance(data, dict) else None
-        if not isinstance(info, dict):
-            continue
-        s_state = str(info.get("state", "?"))
-        total = info.get("total")
-        progress = f"{info.get('done', 0)}/{total}" if total else str(info.get("done", 0))
-        if info.get("failed"):
-            progress += f" ({info['failed']} failed)"
-        step_sections.append(ROW.format(
-            name=html.escape(step), cls=_cls(s_state),
-            state=html.escape(s_state), progress=html.escape(progress),
-            current=html.escape(str(info.get("current") or "-"))))
-        for entry in info.get("errors", []):
-            error_entries.append(
-                f"<p><strong>{html.escape(str(entry.get('item', '?')))}:"
-                f"</strong></p><pre>{html.escape(str(entry.get('error', '?')))}</pre>")
-    if step_sections:
-        sections.append("<h2>Steps</h2><table><tr><th>Step</th><th>State</th>"
-                        "<th>Progress</th><th>Current file</th></tr>"
-                        + "\n".join(step_sections) + "</table>")
-    if error_entries:
-        sections.append(ERROR_BOX.format(
-            entries="\n".join(error_entries),
-            hint=html.escape("./run.sh --verbose --log-file "
-                             "/tmp/opencode/transcriber-debug.log")))
-    elif state == "failed":
-        sections.append('<p class="hint">The last run failed; '
-                        'see the runner output for details.</p>')
-    return PAGE.format(updated=html.escape(str(data.get("updated", "-"))),
-                       path=html.escape(path),
-                       run_section=sections[0], steps="".join(sections[1:]),
-                       errors="")
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            '<title>Transcriber status</title><style>' + STYLE + '</style></head>'
+            '<body><main><div id="connection" role="status"></div><div id="dashboard">'
+            + render_view(data) + '</div><footer>' + esc(path) + '</footer></main>'
+            '<script>' + SCRIPT + '</script></body></html>')
 
 
 class Handler(BaseHTTPRequestHandler):
     status_path: str = ""
 
-    def do_GET(self) -> None:  # noqa: N802 (http.server API)
-        if self.path.startswith("/status.json"):
-            body = json.dumps(status.read(), indent=2, ensure_ascii=False)
-            content_type = "application/json"
-        elif self.path in ("", "/", "/index.html"):
-            body = render_html(status.read(), self.status_path)
-            content_type = "text/html; charset=utf-8"
+    def do_GET(self) -> None:  # noqa: N802
+        data = status.snapshot(status.read(Path(self.status_path) if self.status_path else None))
+        route = self.path.split("?", 1)[0]
+        if route == "/status.json":
+            body, content_type = json.dumps(data, indent=2, ensure_ascii=False), "application/json"
+        elif route == "/view":
+            body, content_type = render_view(data), "text/html; charset=utf-8"
+        elif route in ("/", "/index.html"):
+            body, content_type = render_html(data, self.status_path), "text/html; charset=utf-8"
+        elif route == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
         else:
             self.send_error(404)
             return
         payload = body.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
-        pass  # keep the console clean
+        pass
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int,
                         default=int(os.environ.get("TRANSCRIBER_MONITOR_PORT", "8765")))
     args = parser.parse_args()
     Handler.status_path = str(status.status_file())
     server = HTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"serving {Handler.status_path} on http://localhost:{args.port}/ "
-          "(Ctrl-C stops)")
+    print(f"http://localhost:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
