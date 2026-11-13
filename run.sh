@@ -1,8 +1,10 @@
 #!/bin/sh
-# Single entry point: first transcribe new Windows Sound Recorder recordings,
-# then generate AI summaries for all transcript notes that do not have one.
-# The two steps are independent applications; both are stateless and only
-# read existing files / write new ones.
+# Single entry point: transcribe new Windows Sound Recorder recordings,
+# generate AI summaries for transcript notes without one, and recycle fully
+# verified recordings older than seven days to the Windows Recycle Bin.
+# Transcription and cleanup run in parallel; summarization starts when
+# transcription finishes. The steps are independent applications; all are
+# stateless and only read existing files / write new ones.
 #
 # The folder and model configuration lives here (once) and is passed to the
 # applications via environment variables.  Pre-setting a variable before
@@ -11,7 +13,7 @@
 # run.py is the command-line application. This file only bootstraps its
 # configuration and environment. Use --help for options, --verbose for
 # diagnostics, --status for the last run's monitoring status, --monitor to
-# serve the status as a tiny local website, or no flags for the two Obsidian
+# serve the status as a tiny local website, or no flags for the three Obsidian
 # balloon count lines plus the bare monitoring URL.
 set -e
 cd "$(dirname "$0")"

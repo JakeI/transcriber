@@ -108,9 +108,13 @@ def percent(value, unknown: str = "not yet known") -> str:
     return f"{float(value):.1f}%" if value is not None else unknown
 
 
-def bar(value, label: str) -> str:
-    attr = f' value="{max(0, min(100, float(value))):.1f}"' if value is not None else ""
-    return f'<progress max="100"{attr} aria-label="{esc(label)}"></progress>'
+def bar(value, label: str, animated: bool = False) -> str:
+    """A progress bar; animated (indeterminate) only while work is in flight."""
+    if animated:
+        return f'<progress max="100" aria-label="{esc(label)}"></progress>'
+    shown = 0.0 if value is None else value
+    return (f'<progress max="100" value="{max(0, min(100, float(shown))):.1f}"'
+            f' aria-label="{esc(label)}"></progress>')
 
 
 def sparkline(history: list[dict], key: str, label: str) -> str:
@@ -145,10 +149,15 @@ def render_view(data: dict) -> str:
             f'<p>Finished {esc(run.get("finished"))} · Exit code {esc(run.get("exit"))}</p></section>')
     if state == "running" and data.get("heartbeat_at") and time.time() - data["heartbeat_at"] > 10:
         sections.append('<p class="error">No recent heartbeat — the run may have stopped unexpectedly.</p>')
+    parallel = run.get("parallel") or []
+    parallel_note = (f'<p>Running in parallel: <strong>{esc(" + ".join(parallel))}</strong></p>'
+                     if len(parallel) > 1 else "")
     sections.append(
         '<section class="card"><div class="row"><h2>Overall progress</h2>'
         f'<strong>{percent(run.get("progress_percent"))}</strong></div>'
-        + bar(run.get("progress_percent"), "Overall progress")
+        + bar(run.get("progress_percent"), "Overall progress",
+              animated=state == "running" and run.get("progress_percent") is None)
+        + parallel_note
         + '<p class="muted"><small>Steps are equally weighted; transcription uses audio duration, '
         'summaries use transcript size; cleanup counts recordings. Estimates are not guarantees.</small></p>'
         + f'<p>Elapsed <strong>{duration(run.get("elapsed_seconds"))}</strong> · '
@@ -158,6 +167,9 @@ def render_view(data: dict) -> str:
                    ("Transcription", " / ".join(str(run.get(k) or "—") for k in ("engine", "transcription_model"))),
                    ("Summary model", run.get("summary_model")),
                    ("Runner PID / child PID", f'{run.get("pid", "—")} / {run.get("child_pid", "—")}'),
+                   ("Children (PIDs)", ", ".join(f'{name} {pid}' for name, pid in
+                                                 (run.get("child_pids") or {}).items()) or None),
+                   ("Priority (nice)", run.get("nice") if run.get("nice") is not None else None),
                    ("Log file", run.get("log_file")), ("Exit code", run.get("exit"))])
         + '</details></section>')
     resource_position = len(sections)
@@ -171,14 +183,21 @@ def render_view(data: dict) -> str:
                   f'{esc(info.get("written", info.get("done", 0)))} notes written')
         sections.append(
             f'<section class="card"><div class="row"><h2>{esc(step.title())}</h2>'
-            f'<span class="badge {esc(info.get("state"))}">{esc(info.get("state"))}</span></div>'
-            + bar(info.get("progress_percent"), f"{step} queue progress")
+            f'<span class="badge {esc(info.get("state"))}">{esc(info.get("state"))}</span>'
+            + ('<span class="badge running">in parallel</span>'
+               if info.get("state") == "running" and len(parallel) > 1 else "")
+            + '</div>'
+            + bar(info.get("progress_percent"), f"{step} queue progress",
+                  animated=info.get("state") == "running"
+                  and info.get("progress_percent") is None)
             + f'<p>{esc(completed)} / {esc(info.get("total"))} inputs processed · '
             f'{counts} · '
             f'<span class="{"failed" if info.get("failed") else ""}">{info.get("failed", 0)} failed</span>'
             f' · {percent(info.get("progress_percent"))}</p>'
             f'<p class="muted">Elapsed {duration(info.get("elapsed_seconds"))} · '
             f'remaining ≈ {duration(info.get("eta_seconds"))}</p>')
+        if info.get("state") == "pending":
+            sections.append('<p class="muted">Waiting to start — the bar fills once this step runs.</p>')
         if step == "summarize":
             model = info.get("model") or run.get("summary_model") or (info.get("item") or {}).get("model")
             sections.append(f'<p class="summary-model">Summary model: <code>{esc(model)}</code></p>')
@@ -198,7 +217,9 @@ def render_view(data: dict) -> str:
             sections.append(
                 f'<h3 class="file">{esc(item["name"])}</h3>'
                 f'<p>{esc(item.get("phase"))}</p>'
-                + bar(current_progress, "Current file progress")
+                + bar(current_progress, "Current file progress",
+                      animated=info.get("state") == "running"
+                      and current_progress is None)
                 + details([
                     ("File progress", percent(current_progress) if current_progress is not None
                      else "waiting — server/model has no progress counter"),
@@ -278,10 +299,19 @@ def render_view(data: dict) -> str:
         '<section class="card"><h3>Linux / WSL host</h3>'
         f'<p>CPU <strong>{percent(system.get("cpu_percent"))}</strong></p>'
         + bar(system.get("cpu_percent"), "Host CPU usage")
-        + f'<p>RAM <strong>{memory(system.get("memory_used_bytes"))} / '
-        f'{memory(system.get("memory_total_bytes"))}</strong></p>'
-        + bar(system.get("memory_percent"), "Host RAM usage")
-        + f'<small>Available {memory(system.get("memory_available_bytes"))}</small></section></div>'
+        + f'<p>{"WSL VM RAM" if system.get("memory_source") == "windows-host" else "RAM"}'
+          f' <strong>{memory(system.get("memory_used_bytes"))} / '
+          f'{memory(system.get("memory_total_bytes"))}</strong></p>'
+        + bar(system.get("memory_percent"), "RAM usage")
+        + (f'<p>Host RAM (Windows) <strong>{memory(system.get("host_memory_total_bytes"))}</strong></p>'
+           if system.get("memory_source") == "windows-host" else
+           '<p class="muted">Host RAM (Windows): not available — '
+           'showing the WSL VM limit instead.</p>'
+           if system.get("memory_source") == "wsl-vm" else "")
+        + f'<small>Available {memory(system.get("memory_available_bytes"))}'
+          + (f' · percentages relative to the WSL VM'
+             if system.get("memory_source") == "windows-host" else "")
+          + '</small></section></div>'
         f'<p class="muted"><small>{esc(resources.get("scope", "Resource samples appear while the runner is active."))}</small></p>')
     errors = []
     if run.get("error"):

@@ -2,7 +2,9 @@
 """Command-line runner. run.sh supplies configuration and the uv environment.
 
 The transcriber and summarizer stay independent processes. Their output is
-streamed, not held until the whole step finishes.
+streamed, not held until the whole step finishes. Steps run in parallel
+where they are independent: transcription and recycling start together,
+and summarization starts as soon as the transcription child exits.
 """
 
 from __future__ import annotations
@@ -109,6 +111,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--summary-model", help="override SUMMARY_MODEL")
     parser.add_argument("--timeout", type=positive_int,
                         help="OpenCode timeout in seconds (overrides SUMMARY_TIMEOUT)")
+    parser.add_argument("--nice", type=int, default=10, metavar="N",
+                        help="run child steps at niceness N to stay background-friendly "
+                             "(0 disables; default: 10)")
     transcriber = parser.add_argument_group("transcription options")
     transcriber.add_argument("--model", help="override TRANSCRIBER_MODEL")
     transcriber.add_argument("--engine", choices=("local", "kit"),
@@ -215,6 +220,39 @@ def terminate_worker(process) -> None:
         process.wait()
 
 
+def apply_priority(command: list[str], name: str, nice: int,
+                   lookup=shutil.which) -> list[str]:
+    """Wrap a child command in nice/ionice so steps stay background tasks.
+
+    The runner spawns children while reader threads are active, so the
+    priority is applied via exec wrappers instead of a preexec_fn (which is
+    deadlock-prone in multi-threaded programs). Both binaries are optional:
+    without them the plain command is returned. For cleanup the idle-I/O
+    class is the outer wrapper so it covers the whole child process tree.
+    """
+    if nice:
+        nice_binary = lookup("nice")
+        if nice_binary:
+            command = [nice_binary, "-n", str(nice), *command]
+    if name == "cleanup":
+        ionice = lookup("ionice")
+        if ionice:
+            command = [ionice, "-c3", *command]
+    return command
+
+
+class Child:
+    """One spawned pipeline step plus the state of its streamed output."""
+
+    def __init__(self, name: str, step: str, process: subprocess.Popen):
+        self.name = name
+        self.step = step
+        self.process = process
+        self.started = time.monotonic()
+        self.exit_code: int | None = None
+        self.recent_output: list[str] = []
+
+
 def show_status(raw: bool = False) -> int:
     """Display the monitoring status file (for --status)."""
     data = status.snapshot(status.read())
@@ -231,6 +269,11 @@ def show_status(raw: bool = False) -> int:
           f"started: {run.get('started', '?')}, "
           f"finished: {run.get('finished', '-')}, "
           f"exit: {run.get('exit', '-')})")
+    parallel = run.get("parallel") or []
+    if len(parallel) > 1:
+        print("running in parallel: " + " + ".join(parallel))
+    for step_name, pid in (run.get("child_pids") or {}).items():
+        print(f"  {step_name} child pid: {pid}")
     if run.get("reason"):
         print(f"result: {run['reason']}")
     if run.get("summary_model"):
@@ -317,12 +360,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     with log_context as log_file, contextlib.ExitStack() as cleanup:
+        print_lock = threading.Lock()  # child reader threads emit concurrently
+
         def emit(message: str, *, error: bool = False) -> None:
-            message = redact(message)
-            print(message, file=sys.stderr if error else sys.stdout, flush=True)
-            if log_file is not None:
-                log_file.write(message + "\n")
-                log_file.flush()
+            with print_lock:
+                message = redact(message)
+                print(message, file=sys.stderr if error else sys.stdout, flush=True)
+                if log_file is not None:
+                    log_file.write(message + "\n")
+                    log_file.flush()
 
         def debug(message: str) -> None:
             if args.verbose:
@@ -371,18 +417,157 @@ def main(argv: list[str] | None = None) -> int:
             steps.append(("cleanup", options))
         step_names = {"transcriber": "transcribe", "summarizer": "summarize", "cleanup": "cleanup"}
 
-        monitor_server = tracker = process = None
+        monitor_server = tracker = None
         exit_code = 1
         reason = "Runner stopped unexpectedly"
         if not args.dry_run:
             status.run_started(args.step, steps=[step_names[name] for name, _ in steps])
         cleanup.enter_context(handle_interrupts())
+
+        # ---- parallel, dependency-aware scheduling -----------------------
+        # Transcription and recycling are independent (cleanup only touches
+        # old recordings that already have verified transcripts and
+        # summaries) and start together. Summarization waits for the
+        # transcribe child to exit — whatever its exit code — because it
+        # only reads notes that already exist. Defined before the try block
+        # so the interrupt handlers below can always reach them.
+        selected = dict(steps)
+        condition = threading.Condition()
+        finished: list[Child] = []  # exited children awaiting finalization
+        running: dict[str, Child] = {}  # step name -> running child
+        reader_threads: list[threading.Thread] = []
+        cancelled = False
+        pending_summarize = "summarizer" in selected and "transcriber" in selected
+
+        def stream_child(child: Child) -> None:
+            """Stream one child's stdout, then publish its exit code."""
+            try:
+                assert child.process.stdout is not None
+                with child.process.stdout as stream:
+                    for line in stream:
+                        emit(line.rstrip("\n"))
+                        child.recent_output = (child.recent_output
+                                               + [redact(line.rstrip("\n"))])[-30:]
+            except (OSError, ValueError):
+                terminate_worker(child.process)
+            finally:
+                try:
+                    code = child.process.wait()
+                except (OSError, ValueError):
+                    code = child.process.poll()
+                    code = 1 if code is None else code
+                with condition:
+                    child.exit_code = code
+                    finished.append(child)
+                    condition.notify_all()
+
+        def publish_parallel() -> None:
+            if not args.dry_run:
+                status.set_parallel(
+                    list(running),
+                    {step: child.process.pid
+                     for step, child in running.items()})
+
+        def note_failure(failure: str) -> None:
+            nonlocal reason
+            reason = (failure if reason == "Completed successfully"
+                      else reason + "; " + failure)
+
+        def finish_child(child: Child, code: int) -> bool:
+            """Apply the per-step exit handling; True on run cancellation."""
+            nonlocal exit_code
+            if cancelled:
+                debug(f"{child.name} exited {code} during cancellation; "
+                      "not a step failure")
+                return False
+            debug(f"{child.name} exited {code} after "
+                  f"{time.monotonic() - child.started:.1f}s")
+            if code == 0:
+                return False
+            failure = (f"{child.name} terminated by {signal.Signals(-code).name}"
+                       if code < 0 else f"{child.name} failed (exit {code})")
+            if code < 0 or code in (130, 143):
+                exit_code = code if code > 0 else 128 - code  # cancellation wins
+            elif not exit_code:
+                exit_code = code
+            note_failure(failure)
+            emit(f"error: {failure}. Debug with: "
+                 f"./run.sh --verbose --step {child.step}", error=True)
+            if not args.dry_run:
+                info = status.read().get(child.step, {})
+                if info.get("state") != "failed":
+                    status.step_finished(child.step, ok=False, extra={
+                        "error": failure, "output_tail": list(child.recent_output),
+                    })
+                status.update({"run": {"error": reason}})
+            return code < 0 or code in (130, 143)
+
+        def start_child(name: str, options: list[str]) -> Child | None:
+            nonlocal exit_code
+            step = step_names[name]
+            command = apply_priority(
+                [sys.executable, "-u", str(project / f"{name}.py"), *options],
+                name, args.nice,
+                lookup=lambda binary: shutil.which(binary, path=env.get("PATH")))
+            debug(f"Starting {name}: {shlex.join(command)}")
+            try:
+                process = subprocess.Popen(
+                    command, cwd=project, env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                    errors="replace", bufsize=1, start_new_session=True,
+                )
+            except OSError as exc:
+                failure = redact(str(exc))
+                exit_code = exit_code or 1
+                note_failure(failure)
+                if args.verbose:
+                    emit(traceback.format_exc(), error=True)
+                emit(f"error: {name}: {reason}", error=True)
+                if not args.dry_run:
+                    status.add_step_error(step, name, reason)
+                    status.step_finished(step, ok=False, extra={"error": reason})
+                return None
+            child = Child(name, step, process)
+            running[step] = child
+            publish_parallel()
+            thread = threading.Thread(target=stream_child, args=(child,),
+                                      name=f"reader-{step}", daemon=True)
+            reader_threads.append(thread)
+            thread.start()
+            return child
+
+        def wait_for_finished() -> Child | None:
+            with condition:
+                while not finished:
+                    if not running:
+                        return None
+                    condition.wait()
+                return finished.pop(0)
+
+        def terminate_running() -> None:
+            for child in list(running.values()):
+                terminate_worker(child.process)
+
+        def join_readers(timeout: float = 5.0) -> None:
+            for thread in reader_threads:
+                thread.join(timeout=timeout)
+
+        def launch(name: str) -> None:
+            nonlocal pending_summarize
+            if start_child(name, selected[name]) is None:
+                if name == "transcriber" and "summarizer" in selected:
+                    # A failed transcriber spawn must not block summarizing
+                    # notes that already exist.
+                    pending_summarize = False
+                    start_child("summarizer", selected["summarizer"])
+
         try:
             if not args.dry_run:
                 status.update({"run": {
                     "engine": args.engine or env.get("TRANSCRIBER_ENGINE", "local"),
                     "transcription_model": args.model or env.get("TRANSCRIBER_MODEL"),
                     "summary_model": env.get("SUMMARY_MODEL"),
+                    "nice": args.nice or None,
                     "log_file": str(args.log_file) if args.log_file else None,
                 }})
                 from telemetry import RuntimeTracker
@@ -409,70 +594,46 @@ def main(argv: list[str] | None = None) -> int:
 
             exit_code = 0
             reason = "Completed successfully"
-            for name, options in steps:
-                step = step_names[name]
-                if exit_code and name != "cleanup":
-                    if not args.dry_run:
-                        status.step_skipped(step, "Not started: " + reason)
-                    continue
-                command = [sys.executable, "-u", str(project / f"{name}.py"), *options]
-                step_started = time.monotonic()
-                debug(f"Starting {name}: {shlex.join(command)}")
-                process = None
-                recent_output = []
-                try:
-                    process = subprocess.Popen(
-                        command, cwd=project, env=env, stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                        errors="replace", bufsize=1, start_new_session=True,
-                    )
-                    if not args.dry_run:
-                        status.update({"run": {"step": step, "child_pid": process.pid}})
-                    assert process.stdout is not None
-                    with process.stdout:
-                        for line in process.stdout:
-                            emit(line.rstrip("\n"))
-                            recent_output = (recent_output + [redact(line.rstrip("\n"))])[-30:]
-                    code = process.wait()
-                except OSError as exc:
-                    terminate_worker(process)
-                    failure = redact(str(exc))
-                    reason = failure if exit_code == 0 else reason + "; " + failure
-                    if args.verbose:
-                        emit(traceback.format_exc(), error=True)
-                    emit(f"error: {name}: {reason}", error=True)
-                    exit_code = exit_code or 1
-                    if not args.dry_run:
-                        status.add_step_error(step, name, reason)
-                        status.step_finished(step, ok=False, extra={"error": reason})
-                    continue
-                debug(f"{name} exited {code} after {time.monotonic() - step_started:.1f}s")
-                if code:
-                    failure = (f"{name} terminated by {signal.Signals(-code).name}" if code < 0
-                               else f"{name} failed (exit {code})")
-                    reason = failure if exit_code == 0 else reason + "; " + failure
-                    exit_code = exit_code or (code if code > 0 else 128 - code)
-                    emit(f"error: {failure}. Debug with: ./run.sh --verbose --step {step}",
-                         error=True)
-                    if not args.dry_run:
-                        info = status.read().get(step, {})
-                        if info.get("state") != "failed":
-                            status.step_finished(step, ok=False, extra={
-                                "error": failure, "output_tail": recent_output,
-                            })
-                        status.update({"run": {"error": reason}})
-                    if code < 0 or code in (130, 143):
-                        break  # cancellation must not start a new recycle operation
+
+            if "transcriber" in selected:
+                launch("transcriber")
+            if "cleanup" in selected:
+                start_child("cleanup", selected["cleanup"])
+            if "summarizer" in selected and not pending_summarize:
+                start_child("summarizer", selected["summarizer"])
+
+            while True:
+                child = wait_for_finished()
+                if child is None:
+                    break
+                running.pop(child.step, None)
+                publish_parallel()
+                if finish_child(child, child.exit_code) and not cancelled:
+                    cancelled = True
+                    debug("Cancelling the run: terminating remaining children")
+                    terminate_running()
+                    publish_parallel()
+                if child.name == "transcriber" and pending_summarize:
+                    pending_summarize = False
+                    if not cancelled:
+                        start_child("summarizer", selected["summarizer"])
+            join_readers()
         except (RunInterrupted, KeyboardInterrupt) as exc:
             signum = exc.signum if isinstance(exc, RunInterrupted) else signal.SIGINT
             exit_code = 128 + signum
             reason = f"Interrupted by {signal.Signals(signum).name}"
-            terminate_worker(process)
+            terminate_running()
+            running.clear()
+            publish_parallel()
+            join_readers()
             emit(f"error: {reason}", error=True)
         except Exception as exc:
             exit_code = 1
             reason = f"{type(exc).__name__}: {redact(str(exc))}"
-            terminate_worker(process)
+            terminate_running()
+            running.clear()
+            publish_parallel()
+            join_readers()
             if args.verbose:
                 emit(traceback.format_exc(), error=True)
             emit(f"error: {reason}", error=True)

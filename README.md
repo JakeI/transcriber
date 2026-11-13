@@ -16,8 +16,9 @@ A small pipeline that turns audio recordings into Obsidian notes:
   Recycle Bin once transcript and summaries fully match them (see
   [Recording cleanup](#recording-cleanup)).
 - **`run.sh` / `run.py`** — the single entry point and CLI runner. It sets
-  all configuration once and launches the three steps (transcribe →
-  summarize → cleanup) one after the other as independent processes.
+  all configuration once and launches the three steps as independent
+  processes, running them in parallel where they are independent
+  (see [Parallel steps](#parallel-steps)).
   `run.sh` is the only command you normally need.
 - **`status.py` / `monitor.py`** — a shared monitoring status file, a
   `--status` command and a tiny local website showing it (see
@@ -90,6 +91,7 @@ held until an entire step finishes.
 | `--step cleanup` | Run only recording cleanup |
 | `--no-cleanup` | Disable the cleanup step for this run |
 | `--dry-run` | Inspect all steps without writing notes, calling models or moving files |
+| `--nice N` | Run step processes at niceness N so they stay background-friendly (default 10; 0 disables) |
 | `--limit N` | Generate at most N missing summaries |
 | `--summary-model MODEL` | Override `SUMMARY_MODEL` for this run |
 | `--timeout SECONDS` | Override the per-summary OpenCode timeout |
@@ -487,6 +489,40 @@ recycles verified old recordings — the recordings themselves, never notes):
 
 Manual edits to any note are therefore safe between runs.
 
+## Parallel steps
+
+The three steps run as independent processes **in parallel where they are
+independent**:
+
+- **Transcribe and cleanup start together.** Cleanup only ever touches old
+  recordings that already have a fully verified transcript and linked
+  summaries — never the files transcription is currently processing, and
+  never notes.
+- **Summarize starts as soon as the transcribe child exits** (whatever its
+  exit code), so transcripts written by this run are still summarized in
+  the same run. If transcription is not part of the run, summarize starts
+  immediately.
+
+The dashboard shows which steps are running simultaneously ("Running in
+parallel: transcribe + cleanup" plus an *in parallel* badge on each affected
+panel), and `./run.sh --status` prints the same line with each child's PID.
+
+### Background-friendly priorities
+
+Everything runs as a background task: children get niceness `--nice N`
+(default **10**, `--nice 0` disables) so they use idle CPU fully but yield
+immediately to anything else you are doing. The cleanup step additionally
+runs with idle I/O priority (`ionice -c3`) when available, so hashing and
+recycling never make the desktop sluggish. The applied niceness is visible
+in the dashboard's Run details. There is no throttling logic — the OS
+scheduler enforces the background behavior, and the dashboard's CPU/load
+figures let you watch it.
+
+Cancellation is run-wide: SIGINT/SIGTERM (or a child killed by a signal)
+terminates all running step processes at once; a cleanup child caught
+mid-recycle is reported as `unconfirmed` (check the Recycle Bin). Ordinary
+per-step failures never cancel the other steps.
+
 ## Monitoring
 
 The monitoring website starts **automatically with every run** (the first
@@ -541,6 +577,14 @@ also remembered.
   normalized to all logical cores. RAM sums RSS (shared pages may be counted
   more than once). Remote inference and the shared OpenCode service are not
   part of the process tree; host metrics include local background workloads.
+  Under WSL, memory figures come from the WSL VM (`/proc/meminfo`) and are
+  labelled as such; the true Windows host RAM is queried once from PowerShell
+  and shown next to the VM limit, so a `.wslconfig` memory cap is never
+  mistaken for the machine's real RAM.
+
+A step that has not started yet shows a static empty bar ("waiting to
+start"), not an animation. The animated indeterminate bar is reserved for
+work actually in flight whose server provides no percentage.
 
 Queue progress is weighted by recording duration / transcript size rather
 than just file count. Local Whisper reports decoded audio position;

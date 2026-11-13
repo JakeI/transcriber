@@ -53,6 +53,10 @@ class StatusFileTest(unittest.TestCase):
 
     def test_helpers_write_expected_shape(self) -> None:
         status.run_started("all", total={"transcribe": 3}, path=self.path)
+        current = status.read(self.path)
+        self.assertEqual(current["run"]["parallel"], [])
+        self.assertEqual(current["run"]["child_pids"], {})
+        self.assertIsNone(current["run"]["nice"])
         status.step_progress("transcribe", current="a.m4a", done=1, total=3,
                              path=self.path)
         current = status.read(self.path)
@@ -195,6 +199,35 @@ class StatusFileTest(unittest.TestCase):
                 self.assertEqual(data["summarize"]["state"], "interrupted")
                 self.assertIn(name, data["run"]["reason"])
 
+    def test_set_parallel_publishes_children_and_keeps_last_step(self) -> None:
+        status.run_started("all", path=self.path)
+        status.set_parallel(["cleanup", "transcribe"],
+                            {"transcribe": 11, "cleanup": 22}, path=self.path)
+        data = status.read(self.path)
+        # Pipeline order, not alphabetical or insertion order.
+        self.assertEqual(data["run"]["parallel"], ["transcribe", "cleanup"])
+        self.assertEqual(data["run"]["child_pids"],
+                         {"transcribe": 11, "cleanup": 22})
+        self.assertEqual(data["run"]["child_pid"], 11)
+        self.assertEqual(data["run"]["step"], "transcribe, cleanup")
+        status.step_finished("transcribe", ok=True, path=self.path)
+        status.set_parallel([], {}, path=self.path)
+        data = status.read(self.path)
+        self.assertEqual(data["run"]["parallel"], [])
+        self.assertEqual(data["run"]["child_pids"], {})
+        self.assertIsNone(data["run"]["child_pid"])
+        self.assertEqual(data["run"]["step"], "transcribe")
+
+    def test_run_finished_clears_parallel_children(self) -> None:
+        status.run_started("all", path=self.path)
+        status.set_parallel(["summarize"], {"summarize": 5}, path=self.path)
+        status.run_finished(0, path=self.path)
+        data = status.read(self.path)
+        self.assertEqual(data["run"]["parallel"], [])
+        self.assertEqual(data["run"]["child_pids"], {})
+        self.assertIsNone(data["run"]["child_pid"])
+        self.assertEqual(data["run"]["last_child_pids"], {"summarize": 5})
+        self.assertEqual(data["run"]["last_child_pid"], 5)
 
     def test_inflight_recycle_is_marked_unconfirmed_when_run_dies(self) -> None:
         def inject(data):
@@ -252,6 +285,28 @@ class ShowStatusTest(unittest.TestCase):
                 run.show_status(raw=True)
             self.assertEqual(json.loads(buffer.getvalue())["transcribe"]["current"], "a.m4a")
 
+    def test_parallel_children_are_reported(self) -> None:
+        import contextlib
+        import io
+
+        import run
+
+        with tempfile.TemporaryDirectory(prefix="status-test-",
+                                         dir="/tmp/opencode") as temp:
+            path = Path(temp) / "status.json"
+            status.run_started("all", path=path)
+            status.set_parallel(["transcribe", "cleanup"],
+                                {"transcribe": 111, "cleanup": 222}, path=path)
+            buffer = io.StringIO()
+            with patch.dict(os.environ,
+                            {"TRANSCRIBER_STATUS_FILE": str(path)}), \
+                 contextlib.redirect_stdout(buffer):
+                self.assertEqual(run.show_status(), 0)
+            human = buffer.getvalue()
+            self.assertIn("running in parallel: transcribe + cleanup", human)
+            self.assertIn("transcribe child pid: 111", human)
+            self.assertIn("cleanup child pid: 222", human)
+
 
 class RunCliStatusTest(unittest.TestCase):
     def test_status_flag_prints_and_exits(self) -> None:
@@ -293,6 +348,36 @@ class MonitorServerTest(unittest.TestCase):
         self.assertIn("new EventSource('/events')", text)
         self.assertIn("detailsState", text)
         self.assertIn('id="run-details"', text)
+
+    def test_pending_steps_show_a_static_bar_not_an_animation(self) -> None:
+        data = {"run": {"state": "running", "steps": ["transcribe", "summarize", "cleanup"]},
+                "transcribe": {"state": "running", "current": "x.mp4",
+                               "progress_percent": None},
+                "summarize": {"state": "pending", "current": None},
+                "cleanup": {"state": "pending", "current": None}}
+        text = monitor.render_html(data, "status.json")
+        # A step that is doing something with an unknown percentage (e.g. the
+        # KIT API) may animate...
+        self.assertIn('<progress max="100" aria-label="transcribe queue progress">',
+                      text)
+        # ...but a queued step must render an empty, static bar instead.
+        self.assertIn('value="0.0" aria-label="summarize queue progress"', text)
+        self.assertIn('value="0.0" aria-label="cleanup queue progress"', text)
+        self.assertIn("Waiting to start", text)
+
+    def test_parallel_jobs_and_priority_are_visible(self) -> None:
+        data = {"run": {"state": "running", "steps": ["transcribe", "summarize", "cleanup"],
+                        "parallel": ["transcribe", "cleanup"],
+                        "child_pids": {"transcribe": 111, "cleanup": 222},
+                        "nice": 10},
+                "transcribe": {"state": "running", "current": "x.mp4"},
+                "cleanup": {"state": "running"},
+                "summarize": {"state": "pending", "current": None}}
+        text = monitor.render_html(data, "status.json")
+        self.assertIn("Running in parallel: <strong>transcribe + cleanup</strong>", text)
+        self.assertEqual(text.count('class="badge running">in parallel</span>'), 2)
+        self.assertIn("transcribe 111, cleanup 222", text)
+        self.assertIn("Priority (nice)", text)
 
     def test_final_result_and_summary_model_are_visible(self) -> None:
         data = {"run": {"state": "finished", "exit": 0,

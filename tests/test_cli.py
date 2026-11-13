@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -106,11 +107,112 @@ class CLITest(unittest.TestCase):
         return subprocess.run(command + list(args), cwd=self.root, env=self.env,
                               capture_output=True, text=True, timeout=30)
 
+    def start_orchestrated_run(self, *args: str):
+        """Run run.main in a thread with per-step controllable fake children.
+
+        Every child only exits when its release event is set, so the test
+        can inspect the status file between scheduling events. Returns
+        (thread, result, releases, spawned).
+        """
+        import json
+        import run
+
+        releases: dict[str, threading.Event] = {}
+        spawned: list[tuple[list, dict]] = []
+        pids = iter(range(4242, 4342))
+
+        class FakeChild:
+            stdout = io.StringIO("")
+
+            def __init__(self, event: threading.Event):
+                self.release = event
+                self.pid = next(pids)
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.release.wait()
+                self.returncode = 0
+                return 0
+
+        def fake_popen(args, *positional, **keyword):
+            for name in ("transcriber.py", "summarizer.py", "cleanup.py"):
+                if any(str(part).endswith(name) for part in args):
+                    spawned.append((list(args), keyword))
+                    return FakeChild(releases.setdefault(name, threading.Event()))
+            if any("powershell" in str(part).lower() for part in args):
+                # Telemetry's WSL host-memory probe: not a pipeline step.
+                return real_popen(args, *positional, **keyword)
+            raise AssertionError(f"unexpected spawn: {args}")
+
+        result: dict = {}
+
+        def target():
+            with patch.dict(os.environ, self.env), \
+                 patch.object(run.subprocess, "Popen", side_effect=fake_popen), \
+                 contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                result["code"] = run.main(list(args))
+
+        thread = threading.Thread(target=target, name="orchestrated-run",
+                                  daemon=True)
+        thread.start()
+        return thread, result, releases, spawned
+
+    def wait_until(self, predicate, timeout: float = 10.0,
+                   message: str = "condition not met") -> dict:
+        """Poll the fixture status file until predicate(data) holds."""
+        import json
+        deadline = time.monotonic() + timeout
+        last: dict = {}
+        while time.monotonic() < deadline:
+            try:
+                last = json.loads(
+                    (self.root / "status.json").read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                last = {}
+            if predicate(last):
+                return last
+            time.sleep(0.02)
+        self.fail(f"{message}; last status: {last}")
+
+    def shutdown_orchestrated(self, thread, releases) -> None:
+        """Release every child (including late spawns) and stop the run.
+
+        A summarize child may be spawned while the failure cleanup is
+        already running, so a single release pass is not enough — the
+        thread must exit for its Popen patch context to close.
+        """
+        for _ in range(5):
+            for event in releases.values():
+                event.set()
+            thread.join(timeout=5)
+            if not thread.is_alive():
+                return
+        self.fail("orchestrated run hung after cleanup")
+
+    def release_all_and_join(self, thread, result: dict, releases) -> dict:
+        import json
+        # A released child may trigger one more spawn (summarize starts
+        # after transcribe exits), whose release event only exists later.
+        for _ in range(5):
+            for event in releases.values():
+                event.set()
+            thread.join(timeout=5)
+            if not thread.is_alive():
+                break
+        else:
+            self.fail("orchestrated run hung")
+        self.assertEqual(result.get("code"), 0, result)
+        return json.loads((self.root / "status.json").read_text(encoding="utf-8"))
+
     def test_help(self) -> None:
         result = self.run_cli("--help")
         self.assertEqual(result.returncode, 0)
         for option in ("--verbose", "--step", "--log-file", "--timeout", "--dry-run",
-                       "--no-monitor"):
+                       "--no-monitor", "--nice"):
             self.assertIn(option, result.stdout)
         self.assertFalse(self.called.exists())
 
@@ -147,7 +249,10 @@ class CLITest(unittest.TestCase):
         self.transcript()
         result = self.run_cli(cleanup=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stdout, "transcripts: 0\nsummaries: 1\nrecycled: 0\n")
+        # Cleanup runs in parallel now, so "recycled" may print before the
+        # other step counts; only the machine-readable lines matter.
+        self.assertEqual(sorted(result.stdout.splitlines()),
+                         ["recycled: 0", "summaries: 1", "transcripts: 0"])
         data = json.loads((self.root / "status.json").read_text())
         self.assertEqual(data["run"]["steps"], ["transcribe", "summarize", "cleanup"])
         self.assertEqual(data["cleanup"]["state"], "done")
@@ -174,7 +279,144 @@ class CLITest(unittest.TestCase):
         self.assertEqual(set(self.vault.rglob("*")), before)
         self.assertFalse(self.called.exists())
 
-    def test_cleanup_never_starts_after_a_cancelled_child(self) -> None:
+    def test_transcribe_and_cleanup_run_in_parallel(self) -> None:
+        import json
+        thread, result, releases, spawned = self.start_orchestrated_run("--no-monitor")
+        try:
+            data = self.wait_until(
+                lambda d: set((d.get("run") or {}).get("parallel") or [])
+                == {"transcribe", "cleanup"},
+                message="transcribe and cleanup never ran in parallel")
+            self.assertEqual(set(data["run"]["child_pids"]),
+                             {"transcribe", "cleanup"})
+            self.assertEqual(data["run"]["nice"], 10)  # default niceness
+            self.assertTrue(all(kwargs.get("preexec_fn") is None
+                                for _args, kwargs in spawned))
+            for args, _kwargs in spawned:
+                if any(str(part).endswith("cleanup.py") for part in args):
+                    self.assertTrue(args[0].endswith("/ionice"), args[:2])
+                    self.assertEqual(args[1:2], ["-c3"])
+                    nice_index = 2  # nice sits inside the ionice wrapper
+                else:
+                    nice_index = 0
+                self.assertTrue(args[nice_index].endswith("/nice"), args[:4])
+                self.assertEqual(args[nice_index + 1:nice_index + 3], ["-n", "10"])
+            releases["cleanup.py"].set()
+            self.wait_until(
+                lambda d: (d.get("run") or {}).get("parallel") == ["transcribe"],
+                message="cleanup never finished while transcribe kept running")
+            releases["transcriber.py"].set()
+            self.wait_until(
+                lambda d: (d.get("run") or {}).get("parallel") == ["summarize"],
+                message="summarize did not start after transcribe exited")
+            final = self.release_all_and_join(thread, result, releases)
+            self.assertEqual(final["run"]["state"], "finished")
+            self.assertEqual(final["run"]["parallel"], [])
+            self.assertEqual(final["run"]["child_pids"], {})
+            self.assertEqual(final["run"]["step"], "summarize")
+        finally:
+            self.shutdown_orchestrated(thread, releases)
+
+    def test_summarize_starts_only_after_transcribe_finishes(self) -> None:
+        import json
+        thread, result, releases, _spawned = self.start_orchestrated_run("--no-monitor")
+        try:
+            self.wait_until(
+                lambda d: set((d.get("run") or {}).get("parallel") or [])
+                == {"transcribe", "cleanup"},
+                message="transcribe and cleanup never ran in parallel")
+            for _ in range(10):
+                data = json.loads(
+                    (self.root / "status.json").read_text(encoding="utf-8"))
+                self.assertNotIn("summarize", data["run"]["parallel"])
+                time.sleep(0.01)
+            releases["cleanup.py"].set()
+            data = self.wait_until(
+                lambda d: (d.get("run") or {}).get("parallel") == ["transcribe"],
+                message="cleanup never finished while transcribe kept running")
+            self.assertNotIn("summarize", data["run"]["parallel"])
+            releases["transcriber.py"].set()
+            self.wait_until(
+                lambda d: "summarize" in (d.get("run") or {}).get("parallel", []),
+                message="summarize did not start after transcribe finished")
+            self.release_all_and_join(thread, result, releases)
+        finally:
+            self.shutdown_orchestrated(thread, releases)
+
+    def test_nice_zero_disables_the_priority_helper(self) -> None:
+        import json
+        thread, result, releases, spawned = self.start_orchestrated_run(
+            "--nice", "0", "--no-monitor")
+        try:
+            self.wait_until(
+                lambda d: set((d.get("run") or {}).get("parallel") or [])
+                == {"transcribe", "cleanup"},
+                message="transcribe and cleanup never ran in parallel")
+            final = self.release_all_and_join(thread, result, releases)
+            self.assertIsNone(final["run"]["nice"])
+            self.assertTrue(all(kwargs.get("preexec_fn") is None
+                                for _args, kwargs in spawned))
+            self.assertTrue(all(not args[0].endswith("/nice")
+                                for args, _kwargs in spawned))
+            self.assertTrue(all(args[0].endswith(("python", "ionice"))
+                                for args, _kwargs in spawned))
+        finally:
+            self.shutdown_orchestrated(thread, releases)
+
+    def test_priority_wrapping_is_nice_inside_ionice(self) -> None:
+        import run
+        lookup = {"nice": "/bin/nice", "ionice": "/bin/ionice"}.get
+        python = [sys.executable, "-u", "transcriber.py"]
+        self.assertEqual(
+            run.apply_priority(python, "cleanup", 10, lookup),
+            ["/bin/ionice", "-c3", "/bin/nice", "-n", "10", *python])
+        self.assertEqual(
+            run.apply_priority(python, "transcriber", 10, lookup),
+            ["/bin/nice", "-n", "10", *python])
+        self.assertEqual(run.apply_priority(python, "transcriber", 0, lookup),
+                         python)
+        # Missing binaries degrade silently to the plain command.
+        self.assertEqual(run.apply_priority(python, "cleanup", 5, lambda _: None),
+                         python)
+
+    def test_nice_is_recorded_in_status(self) -> None:
+        import json
+        self.transcript()
+        result = self.run_cli("--nice", "3", "--step", "summarize")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["nice"], 3)
+
+    def test_parallel_step_failure_lets_siblings_finish(self) -> None:
+        import json
+        import run
+        self.transcript()
+        self.env["FAKE_MODE"] = "failure"
+        commands = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(args, *positional, **keyword):
+            commands.append(args)
+            if any(str(part).endswith("transcriber.py") for part in args):
+                raise OSError("synthetic transcriber spawn failure")
+            return real_popen(args, *positional, **keyword)
+
+        with patch.dict(os.environ, self.env), \
+             patch.object(run.subprocess, "Popen", side_effect=fake_popen), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            code = run.main(["--no-monitor"])
+        self.assertEqual(code, 1)
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["state"], "failed")
+        self.assertEqual(data["cleanup"]["state"], "done")
+        self.assertEqual(data["summarize"]["state"], "failed")
+        reason = data["run"]["reason"]
+        self.assertIn("synthetic transcriber spawn failure", reason)
+        self.assertIn("summarizer failed (exit 1)", reason)
+        self.assertIn("; ", reason)
+
+    def test_cancelled_child_terminates_parallel_siblings(self) -> None:
         import json
         import run
         self.transcript()
@@ -182,16 +424,28 @@ class CLITest(unittest.TestCase):
         real_popen = subprocess.Popen
 
         class CancelledChild:
-            pid = 4242
             stdout = io.StringIO("")
+            returncode = None
 
-            def wait(self) -> int:
+            def __init__(self):
+                self.pid = 4242
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.returncode = 130
                 return 130
 
         def fake_popen(args, *positional, **keyword):
             commands.append(args)
             if any(str(part).endswith("summarizer.py") for part in args):
                 return CancelledChild()
+            if any(str(part).endswith("cleanup.py") for part in args):
+                # Keep the sibling busy so the cancellation must stop it.
+                return real_popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    *positional, **keyword)
             return real_popen(args, *positional, **keyword)
 
         with patch.dict(os.environ, self.env), \
@@ -200,32 +454,63 @@ class CLITest(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()):
             code = run.main(["--step", "summarize", "--no-monitor"])
         self.assertEqual(code, 130)
-        self.assertTrue(commands)
-        self.assertFalse(any("cleanup.py" in str(part) for call in commands for part in call))
+        # Cleanup starts in parallel and must be terminated before finishing.
+        self.assertTrue(any("cleanup.py" in str(part)
+                            for call in commands for part in call))
         data = json.loads((self.root / "status.json").read_text())
         self.assertEqual(data["run"]["state"], "interrupted")
-        self.assertEqual(data["cleanup"]["state"], "skipped")
+        self.assertEqual(data["run"]["exit"], 130)
+        self.assertEqual(data["summarize"]["state"], "interrupted")
+        self.assertIn(data["cleanup"]["state"], ("skipped", "interrupted"))
+        self.assertNotEqual(data["cleanup"]["state"], "done")
 
-    def test_cleanup_is_skipped_when_the_runner_is_interrupted(self) -> None:
+    def test_runner_interrupt_terminates_all_parallel_children(self) -> None:
         import json
+        import run
         self.transcript()
         self.env["FAKE_DELAY"] = "30"
-        process = subprocess.Popen(
-            [sys.executable, str(PROJECT / "run.py"), "--step", "summarize",
-             "--no-monitor"], cwd=self.root, env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            time.sleep(2)
-            process.send_signal(signal.SIGTERM)
-            process.communicate(timeout=15)
-            self.assertEqual(process.returncode, 143)
-            data = json.loads((self.root / "status.json").read_text())
-            self.assertEqual(data["run"]["state"], "interrupted")
-            self.assertEqual(data["cleanup"]["state"], "skipped")
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate()
+        real_popen = subprocess.Popen
+
+        def fake_popen(args, *positional, **keyword):
+            if any(str(part).endswith("cleanup.py") for part in args):
+                # Keep cleanup busy so the interrupt must terminate it.
+                return real_popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    *positional, **keyword)
+            return real_popen(args, *positional, **keyword)
+
+        def interrupt_when_parallel():
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                try:
+                    data = json.loads(
+                        (self.root / "status.json").read_text(encoding="utf-8"))
+                except (FileNotFoundError, ValueError):
+                    data = {}
+                if set((data.get("run") or {}).get("parallel") or []) >= \
+                        {"summarize", "cleanup"}:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                time.sleep(0.02)
+            raise AssertionError("summarize and cleanup never ran in parallel")
+
+        watcher = threading.Thread(target=interrupt_when_parallel,
+                                   name="sigterm-watcher", daemon=True)
+        watcher.start()
+        # run.main stays in the main thread so the SIGTERM handler is armed.
+        with patch.dict(os.environ, self.env), \
+             patch.object(run.subprocess, "Popen", side_effect=fake_popen), \
+             contextlib.redirect_stdout(io.StringIO()), \
+             contextlib.redirect_stderr(io.StringIO()):
+            code = run.main(["--step", "summarize", "--no-monitor"])
+        watcher.join(timeout=20)
+        self.assertEqual(code, 143)
+        data = json.loads((self.root / "status.json").read_text())
+        self.assertEqual(data["run"]["state"], "interrupted")
+        self.assertEqual(data["run"]["reason"], "Interrupted by SIGTERM")
+        self.assertIsNone(data["run"]["child_pid"])
+        for step in ("summarize", "cleanup"):
+            self.assertNotEqual(data[step]["state"], "done")
 
     def test_live_monitor_serves_progress_and_resources_during_run(self) -> None:
         import json

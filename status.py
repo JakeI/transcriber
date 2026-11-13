@@ -30,6 +30,8 @@ DEFAULT_STATUS_FILE = "/tmp/transcrber-status.json"
 #   "updated": "2026-11-13 09:30",
 #   "run": {"started": "...", "pid": 123, "host": "...",
 #           "step": "all", "state": "running|finished|failed",
+#           "parallel": ["transcribe", "cleanup"],   # currently running steps
+#           "child_pids": {"transcribe": 111}, "nice": 10,
 #           "finished": "...", "exit": 0},
 #   "transcribe": {"state": "running|done|failed", "current": "file.m4a",
 #                  "done": 3, "total": 7},
@@ -129,7 +131,11 @@ def add_step_error(step: str, item: str, message: str,
 def step_started(step: str, extra: dict | None = None,
                   path: Path | None = None) -> None:
     def change(state):
-        state.setdefault("run", {}).update(state="running", step=step)
+        # The runner owns run["step"] (it may be a comma-joined list of
+        # parallel steps); a child only fills it in when nobody did yet.
+        run = state.setdefault("run", {})
+        run.update(state="running")
+        run.setdefault("step", step)
         state[step] = {
             "state": "running", "started": _now(), "started_at": time.time(),
             "current": None, "item": None, "done": 0, "failed": 0,
@@ -191,6 +197,7 @@ def run_started(step: str, total: dict | None = None,
                 "started_at": time.time(), "requested_step": step,
                 "steps": steps,
                 "pid": os.getpid(), "host": os.uname().nodename,
+                "parallel": [], "child_pids": {}, "nice": None,
                 "finished": None, "exit": None},
         **{name: {"state": "pending", "current": None, "done": 0,
                   "completed": 0, "failed": 0, "total": None}
@@ -204,6 +211,40 @@ def run_started(step: str, total: dict | None = None,
     modify(lambda old: dict(fields, timing=old.get("timing", {})), path)
 
 
+PIPELINE_STEPS = ("transcribe", "summarize", "cleanup")
+
+
+def set_parallel(running_steps: list[str], child_pids: dict[str, int],
+                 path: Path | None = None) -> None:
+    """Publish the set of concurrently running children.
+
+    Atomically updates run["parallel"] (running step names, pipeline
+    order), run["child_pids"] and run["child_pid"], and run["step"]: the
+    comma-joined running steps while anything runs, otherwise the last
+    finished step.
+    """
+    ordered = [name for name in PIPELINE_STEPS if name in running_steps]
+    ordered += sorted(name for name in running_steps if name not in PIPELINE_STEPS)
+
+    def change(state: dict) -> dict:
+        run = state.setdefault("run", {})
+        run["parallel"] = list(ordered)
+        run["child_pids"] = {name: child_pids[name] for name in ordered
+                             if name in child_pids}
+        run["child_pid"] = next(iter(run["child_pids"].values()), None)
+        if ordered:
+            run["step"] = ", ".join(ordered)
+        else:
+            finished = [(name, (state.get(name) or {}).get("finished_at") or 0)
+                        for name in run.get("steps", [])
+                        if (state.get(name) or {}).get("finished_at") is not None]
+            if finished:
+                run["step"] = max(finished, key=lambda entry: entry[1])[0]
+        return state
+
+    modify(change, path)
+
+
 def run_finished(exit_code: int, path: Path | None = None, *,
                  reason: str | None = None) -> None:
     """Persist one terminal result, including steps that never got to finish."""
@@ -215,10 +256,14 @@ def run_finished(exit_code: int, path: Path | None = None, *,
             "Completed successfully" if exit_code == 0 else
             f"Interrupted by {'SIGINT' if exit_code == 130 else 'SIGTERM'}" if interrupted else
             run.get("error") or f"Run failed (exit code {exit_code})")
+        finalized_names = {name.strip()
+                           for name in str(run.get("step") or "").split(",")}
         ended_at = time.time()
         run.update(state=state, reason=redact(message), finished=_now(),
                    finished_at=ended_at, exit=exit_code,
-                   last_child_pid=run.get("child_pid"), child_pid=None)
+                   last_child_pid=run.get("child_pid"),
+                   last_child_pids=run.get("child_pids"),
+                   child_pid=None, child_pids={}, parallel=[])
         if exit_code == 0:
             run["error"] = None
         for step in run.get("steps", ["transcribe", "summarize"]):
@@ -231,7 +276,8 @@ def run_finished(exit_code: int, path: Path | None = None, *,
             elif info.get("state") in (None, "pending"):
                 _finish_step(info, "skipped", ended_at, "Not started: " + message)
             elif info.get("state") == "running" or (
-                    interrupted and step == run.get("step") and info.get("state") == "failed"):
+                    interrupted and step in finalized_names
+                    and info.get("state") == "failed"):
                 _finish_step(info, "interrupted" if interrupted else "failed",
                              ended_at, message)
         if exit_code != 0:

@@ -4,13 +4,40 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import status
 
 LOG = logging.getLogger("recordings.telemetry")
+
+POWERSHELL_FALLBACK = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
+
+def probe_windows_host_memory() -> int | None:
+    """Return the Windows host's total physical RAM in bytes, or None.
+
+    Used only under WSL, where /proc/meminfo describes the WSL VM rather
+    than the real machine. Never raises; None means "unknown".
+    """
+    exe = shutil.which("powershell.exe") or POWERSHELL_FALLBACK
+    try:
+        result = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command",
+             "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode != 0:
+            LOG.debug("PowerShell host-memory probe failed: %s", result.stderr.strip())
+            return None
+        return int(result.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        LOG.debug("PowerShell host-memory probe unavailable", exc_info=True)
+        return None
 
 
 class ResourceSampler:
@@ -19,9 +46,15 @@ class ResourceSampler:
     Process CPU is summed core-percent (100% = one busy core). RSS is summed
     resident memory, so shared pages may be counted more than once. External
     inference servers / the shared OpenCode service are not descendants.
+
+    Under WSL, /proc/meminfo describes the WSL VM, not the real machine:
+    memory percentages stay VM-relative, while ``host_memory_total_bytes``
+    reports the Windows host's total RAM once a one-shot PowerShell probe
+    (run lazily on a daemon thread so sample() never blocks) returns it.
     """
 
-    def __init__(self, pid: int | None = None, proc: Path = Path("/proc")):
+    def __init__(self, pid: int | None = None, proc: Path = Path("/proc"),
+                 host_probe: Callable[[], int | None] | None = None):
         self.pid = pid or os.getpid()
         self.proc = proc
         self.previous = {}
@@ -30,6 +63,38 @@ class ResourceSampler:
         self.ticks = os.sysconf("SC_CLK_TCK")
         self.page_size = os.sysconf("SC_PAGE_SIZE")
         self.cores = os.cpu_count() or 1
+        self.wsl = self._detect_wsl()
+        self.host_probe = host_probe or probe_windows_host_memory
+        self._host_lock = threading.Lock()
+        self._host_memory = None   # bytes, once known; None until then/failed
+        self._host_done = False    # probe finished (result cached, may be None)
+        self._host_thread = None
+
+    def _detect_wsl(self) -> bool:
+        try:
+            text = (self.proc / "version").read_text().lower()
+        except OSError:
+            return False
+        return "microsoft" in text or "wsl" in text
+
+    def _maybe_start_host_probe(self):
+        """Start the one-shot PowerShell probe once, on a daemon thread."""
+        with self._host_lock:
+            if self._host_thread is not None:
+                return
+            self._host_thread = threading.Thread(
+                target=self._run_host_probe, daemon=True, name="host-memory-probe")
+            self._host_thread.start()
+
+    def _run_host_probe(self):
+        try:
+            result = self.host_probe()
+        except Exception:  # probe bugs must never surface in sample()
+            LOG.debug("Host memory probe raised", exc_info=True)
+            result = None
+        with self._host_lock:
+            self._host_memory = result
+            self._host_done = True
 
     def sample(self) -> dict:
         now = time.monotonic()
@@ -82,6 +147,16 @@ class ResourceSampler:
         total_ram = memory["MemTotal"]
         available = memory.get("MemAvailable", memory.get("MemFree", 0))
         rss = sum(p["rss"] for p in selected.values())
+        if self.wsl:
+            self._maybe_start_host_probe()
+            with self._host_lock:
+                host_total, host_done = self._host_memory, self._host_done
+            if host_done and host_total is not None:
+                memory_source, host_total_bytes = "windows-host", host_total
+            else:  # probe still running, or it failed: never fabricate a number
+                memory_source, host_total_bytes = "wsl-vm", None
+        else:  # native Linux: MemTotal IS the host total
+            memory_source, host_total_bytes = "linux-host", total_ram
         return {
             "sampled_at": time.time(), "interval_seconds": round(interval, 2),
             "cpu_count": self.cores,
@@ -97,10 +172,15 @@ class ResourceSampler:
                 "memory_used_bytes": total_ram - available,
                 "memory_available_bytes": available,
                 "memory_percent": round((total_ram - available) / total_ram * 100, 1),
+                "memory_source": memory_source,
+                "host_memory_total_bytes": host_total_bytes,
                 "load_average": list(os.getloadavg()),
             },
-            "scope": "runner + descendant processes; host = this Linux/WSL instance; "
-                     "remote inference and shared OpenCode service excluded; summed RSS",
+            "scope": "runner + descendant processes; memory figures and percentages "
+                     "are relative to the WSL VM (/proc meminfo) under WSL, while "
+                     "host_memory_total_bytes is the Windows host total when known "
+                     "(linux-host: MemTotal is the real host); remote inference and "
+                     "shared OpenCode service excluded; summed RSS",
         }
 
 
