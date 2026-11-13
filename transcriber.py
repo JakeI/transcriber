@@ -17,6 +17,7 @@ Configuration comes from environment variables (set in run.sh):
 - TRANSCRIBER_ENGINE  transcription engine: local (faster-whisper, default)
                       or kit (KIT KI-Toolbox hosted API, key in
                       ~/.config/transcriber/kit-api-key)
+- TRANSCRIBER_DIARIZATION  set to 0 to skip speaker diarization (default on)
 
 Timestamps: the embedded media `creation_time` is the moment the recording
 ENDED, so the recording start is computed as end minus duration.  Titles and
@@ -340,11 +341,41 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
     return "\n\n".join(parts).strip()
 
 
+def apply_diarization(path: str, segments: list[dict],
+                      enabled: bool) -> tuple[list[dict], int | None]:
+    """Attach speaker labels to segments using the local diarization module.
+
+    Returns the segments and the number of identified speakers (None when
+    diarization is disabled or failed; the module itself degrades
+    gracefully and then simply returns the segments unchanged).
+    """
+    if not enabled:
+        return segments, None
+    try:
+        import diarize
+    except ImportError as exc:
+        LOG.warning("Diarization unavailable: %s", exc)
+        return segments, None
+    started = time.monotonic()
+    labeled = diarize.assign_speakers(path, segments)
+    count = diarize.count_speakers(labeled)
+    if count:
+        LOG.debug("Diarization: %s speaker(s) in %.1fs", count,
+                  time.monotonic() - started)
+        log(f"  speakers: {count}")
+    else:
+        LOG.warning("Diarization produced no speaker labels "
+                    "(see debug log for the reason)")
+    return labeled, (count or None)
+
+
 def transcribe(path: Path, model_name: str, language: str | None,
-               timestamps: bool, engine: str) -> tuple[str, str, str]:
+               timestamps: bool, engine: str,
+               diarization: bool = True) -> tuple[str, str, str, int | None]:
     """Transcribe an audio file.
 
-    Returns (markdown text, detected language, speech model label).
+    Returns (markdown text, detected language, speech model label,
+    participant count or None).
     """
     if engine == "kit":
         import engine_kit  # deferred: local engine stays independent
@@ -378,7 +409,8 @@ def transcribe(path: Path, model_name: str, language: str | None,
                   len(segments), time.monotonic() - started)
         label = f"local/{model_name}"
 
-    return segments_to_markdown(segments, timestamps), detected, label
+    segments, participants = apply_diarization(str(path), segments, diarization)
+    return segments_to_markdown(segments, timestamps), detected, label, participants
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +503,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="override TRANSCRIBER_TZ (IANA time zone)")
     p.add_argument("--timestamps", action="store_true",
                    help="prefix transcript paragraphs with [H:MM:SS] stamps")
+    p.add_argument("--no-diarization", action="store_true",
+                   help="skip speaker diarization (otherwise automatic, "
+                        "graceful fallback on failure)")
     p.add_argument("--force", action="store_true",
                    help="re-transcribe recordings that already have a note")
     p.add_argument("--dry-run", action="store_true",
@@ -576,8 +611,10 @@ def main(argv: list[str] | None = None) -> int:
             dest_path = free_variant(dest, sanitize_filename(stem), taken)
 
         LOG.debug("Transcript destination: %s", dest_path)
-        body, detected, speech_model = transcribe(
-            f, model_name, language, args.timestamps, engine)
+        body, detected, speech_model, participants = transcribe(
+            f, model_name, language, args.timestamps, engine,
+            diarization=not args.no_diarization
+            and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0")
         note = build_note(
             title=title,
             body=body,
@@ -590,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
             version_str=version_str,
             speech_model=speech_model,
             language=language or detected,
+            participants=participants,
         )
 
         tmp = dest_path.with_suffix(".md.tmp")

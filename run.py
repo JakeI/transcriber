@@ -163,6 +163,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     transcriber.add_argument("--model", help="override TRANSCRIBER_MODEL")
     transcriber.add_argument("--engine", choices=("local", "kit"),
                              help="override TRANSCRIBER_ENGINE")
+    transcriber.add_argument("--no-diarization", action="store_true",
+                             help="skip speaker diarization for this run")
     transcriber.add_argument("--language", help="override TRANSCRIBER_LANGUAGE")
     transcriber.add_argument("--tz", help="override TRANSCRIBER_TZ")
     transcriber.add_argument("--timestamps", action="store_true",
@@ -244,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
             for name in ("timestamps", "force"):
                 if getattr(args, name):
                     options.append(f"--{name}")
+            if args.no_diarization:
+                options.append("--no-diarization")
             steps.append(("transcriber", options))
         if args.step in ("all", "summarize"):
             options = common.copy()

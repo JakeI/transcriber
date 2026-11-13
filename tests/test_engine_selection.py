@@ -59,8 +59,9 @@ class EngineKitTest(unittest.TestCase):
                                         "language": "de",
                                         "model": "whisper-1",
                                         "duration": 6.0}) as mock:
-            body, detected, label = transcriber.transcribe(
-                Path("fake.m4a"), "small", None, False, "kit")
+            body, detected, label, _participants = transcriber.transcribe(
+                Path("fake.m4a"), "small", None, False, "kit",
+                diarization=False)
         mock.assert_called_once()
         self.assertEqual(detected, "de")
         self.assertEqual(label, "kit/whisper-1")
@@ -74,6 +75,67 @@ class EngineKitTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 transcriber.transcribe(Path("fake.m4a"), "small", None,
                                        False, "kit")
+
+
+class DiarizationIntegrationTest(unittest.TestCase):
+    def test_speakers_are_attached_and_counted(self) -> None:
+        import engine_kit
+        import diarize
+
+        segments = [{"start": 0.0, "end": 3.0, "text": "Hello."},
+                    {"start": 3.5, "end": 6.0, "text": "Hi."}]
+
+        def fake_assign(_path, segs, **kwargs):
+            return [dict(s, speaker=f"Speaker {i + 1}")
+                    for i, s in enumerate(segs)]
+
+        with patch.object(engine_kit, "transcribe_kit",
+                          return_value={"segments": segments,
+                                        "language": "de",
+                                        "model": "whisper-1",
+                                        "duration": 6.0}), \
+             patch.object(diarize, "assign_speakers",
+                          side_effect=fake_assign):
+            body, _detected, _label, participants = transcriber.transcribe(
+                Path("fake.m4a"), "small", None, False, "kit",
+                diarization=True)
+        self.assertEqual(participants, 2)
+        self.assertIn("**Speaker 1:** Hello.", body)
+        self.assertIn("**Speaker 2:** Hi.", body)
+
+    def test_diarization_can_be_disabled(self) -> None:
+        import engine_kit
+
+        with patch.object(engine_kit, "transcribe_kit",
+                          return_value={"segments":
+                                        [{"start": 0.0, "end": 1.0,
+                                          "text": "Only me."}],
+                                        "language": "de",
+                                        "model": "whisper-1",
+                                        "duration": 1.0}):
+            _body, _detected, _label, participants = transcriber.transcribe(
+                Path("fake.m4a"), "small", None, False, "kit",
+                diarization=False)
+        self.assertIsNone(participants)
+
+    def test_failed_diarization_omits_participants(self) -> None:
+        import engine_kit
+        import diarize
+
+        with patch.object(engine_kit, "transcribe_kit",
+                          return_value={"segments":
+                                        [{"start": 0.0, "end": 1.0,
+                                          "text": "Only me."}],
+                                        "language": "de",
+                                        "model": "whisper-1",
+                                        "duration": 1.0}), \
+             patch.object(diarize, "assign_speakers",
+                          return_value=[{"start": 0.0, "end": 1.0,
+                                         "text": "Only me."}]):
+            _body, _detected, _label, participants = transcriber.transcribe(
+                Path("fake.m4a"), "small", None, False, "kit",
+                diarization=True)
+        self.assertIsNone(participants)
 
 
 class CliForwardingTest(unittest.TestCase):
