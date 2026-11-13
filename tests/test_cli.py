@@ -68,6 +68,7 @@ class CLITest(unittest.TestCase):
             TRANSCRIBER_TZ="Europe/Berlin", TRANSCRIBER_LANGUAGE="",
             SUMMARY_MODEL="kit/fake", SUMMARY_TIMEOUT="10",
             OPENCODE_WORKDIR=str(self.root / "workdir"), OPENCODE_BIN=str(self.fake),
+            TRANSCRIBER_STATUS_FILE=str(self.root / "status.json"),
             FAKE_CALLED=str(self.called), FAKE_MODE="success",
         )
 

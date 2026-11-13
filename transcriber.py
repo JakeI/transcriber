@@ -45,6 +45,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from diagnostics import configure, redact
+import status
 
 AUDIO_EXTENSIONS = {".m4a", ".wav", ".mp3", ".wma", ".flac", ".ogg", ".opus",
                     ".mka"}
@@ -592,54 +593,62 @@ def main(argv: list[str] | None = None) -> int:
     taken = set(notes)
     version_str = version()
     transcribed = 0
-    for f, app in pending:
-        started = time.monotonic()
-        log(f"transcribing: {f.name} ({app})")
-        meta = probe_metadata(f, tz)
-        if meta.duration is None:
-            LOG.warning("No duration detected for %s, using 0", f.name)
+    status.step_started("transcribe", {"total": len(pending)})
+    try:
+        for f, app in pending:
+            status.step_progress("transcribe", current=f.name, done=transcribed,
+                                 total=len(pending))
+            started = time.monotonic()
+            log(f"transcribing: {f.name} ({app})")
+            meta = probe_metadata(f, tz)
+            if meta.duration is None:
+                LOG.warning("No duration detected for %s, using 0", f.name)
 
-        now = datetime.now(tz)
-        transcribed_str = format_clock(now)
-        title = note_title(meta.started_at, meta.duration, now)
-        stem = note_stem(meta.started_at, meta.duration, now)
+            now = datetime.now(tz)
+            transcribed_str = format_clock(now)
+            title = note_title(meta.started_at, meta.duration, now)
+            stem = note_stem(meta.started_at, meta.duration, now)
 
-        owned = sorted(name for name, src in notes.items() if src == f.name)
-        if owned and args.force:
-            dest_path = dest / owned[0]  # overwrite the existing own note
-        else:
-            dest_path = free_variant(dest, sanitize_filename(stem), taken)
+            owned = sorted(name for name, src in notes.items() if src == f.name)
+            if owned and args.force:
+                dest_path = dest / owned[0]  # overwrite the existing own note
+            else:
+                dest_path = free_variant(dest, sanitize_filename(stem), taken)
 
-        LOG.debug("Transcript destination: %s", dest_path)
-        body, detected, speech_model, participants = transcribe(
-            f, model_name, language, args.timestamps, engine,
-            diarization=not args.no_diarization
-            and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0")
-        note = build_note(
-            title=title,
-            body=body,
-            src=f,
-            recorder=app,
-            started=meta.started_at,
-            ended=meta.ended_at,
-            transcribed_str=transcribed_str,
-            dur_str=format_duration(meta.duration or 0),
-            version_str=version_str,
-            speech_model=speech_model,
-            language=language or detected,
-            participants=participants,
-        )
+            LOG.debug("Transcript destination: %s", dest_path)
+            body, detected, speech_model, participants = transcribe(
+                f, model_name, language, args.timestamps, engine,
+                diarization=not args.no_diarization
+                and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0")
+            note = build_note(
+                title=title,
+                body=body,
+                src=f,
+                recorder=app,
+                started=meta.started_at,
+                ended=meta.ended_at,
+                transcribed_str=transcribed_str,
+                dur_str=format_duration(meta.duration or 0),
+                version_str=version_str,
+                speech_model=speech_model,
+                language=language or detected,
+                participants=participants,
+            )
 
-        tmp = dest_path.with_suffix(".md.tmp")
-        tmp.write_text(note, encoding="utf-8")
-        tmp.replace(dest_path)
+            tmp = dest_path.with_suffix(".md.tmp")
+            tmp.write_text(note, encoding="utf-8")
+            tmp.replace(dest_path)
 
-        notes[dest_path.name] = f.name
-        transcribed += 1
-        log(f"  wrote: {dest_path} ({time.monotonic() - started:.1f}s)")
-
+            notes[dest_path.name] = f.name
+            transcribed += 1
+            log(f"  wrote: {dest_path} ({time.monotonic() - started:.1f}s)")
+    except Exception as exc:
+        status.step_finished("transcribe", ok=False,
+                             extra={"error": redact(str(exc))[:300]})
+        raise
     log(f"done: {transcribed} note(s) written")
     result(f"transcripts: {transcribed}")
+    status.step_finished("transcribe", ok=True, total=len(pending))
     return 0
 
 

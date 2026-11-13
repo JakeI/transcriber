@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import json
 import os
 import shlex
 import shutil
@@ -20,6 +21,7 @@ import traceback
 from pathlib import Path
 
 from diagnostics import redact
+import status
 
 SUMMARY_AGENT_NAME = "transcriber-summary"
 
@@ -171,11 +173,50 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                              help="include timestamps in transcripts")
     transcriber.add_argument("--force", action="store_true",
                              help="re-transcribe even existing notes (overwrites owned transcripts)")
+    parser.add_argument("--status", action="store_true",
+                        help="print the last run's monitoring status and exit")
+    parser.add_argument("--status-json", action="store_true",
+                        help="with --status: print the raw status JSON")
     return parser.parse_args(argv)
+
+
+def show_status(raw: bool = False) -> int:
+    """Display the monitoring status file (for --status)."""
+    data = status.read()
+    if raw:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    if not data:
+        print("no status recorded yet")
+        return 0
+    run = data.get("run", {})
+    print(f"last update: {data.get('updated', 'unknown')}")
+    state = run.get("state", "unknown")
+    print(f"run: {state} (step: {run.get('step', '?')}, "
+          f"started: {run.get('started', '?')}, "
+          f"finished: {run.get('finished', '-')}, "
+          f"exit: {run.get('exit', '-')})")
+    for step in ("transcribe", "summarize"):
+        info = data.get(step)
+        if not isinstance(info, dict):
+            continue
+        total = f"/{info['total']}" if info.get("total") is not None else ""
+        line = (f"{step}: {info.get('state', '?')} "
+                f"({info.get('done', 0)}{total} done")
+        if info.get("current"):
+            line += f", current: {info['current']}"
+        if info.get("failed"):
+            line += f", {info['failed']} failed"
+        if info.get("error"):
+            line += f", error: {info['error']}"
+        print(line + ")")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.status:
+        return show_status(raw=args.status_json)
     env = os.environ.copy()
     if args.summary_model:
         env["SUMMARY_MODEL"] = args.summary_model
@@ -255,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
                 options += ["--limit", str(args.limit)]
             steps.append(("summarizer", options))
 
+        if not args.dry_run:
+            status.run_started(args.step)
+
+        exit_code = 0
         for name, options in steps:
             command = [sys.executable, "-u", str(project / f"{name}.py"), *options]
             step_started = time.monotonic()
@@ -283,16 +328,20 @@ def main(argv: list[str] | None = None) -> int:
                     emit(traceback.format_exc(), error=True)
                 emit(f"error: {name} {'interrupted' if isinstance(exc, KeyboardInterrupt) else str(exc)}",
                      error=True)
-                return 130 if isinstance(exc, KeyboardInterrupt) else 1
+                exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+                break
             debug(f"{name} exited {code} after {time.monotonic() - step_started:.1f}s")
             if code:
                 emit(f"error: {name} failed (exit {code}). "
                      f"Debug with: ./run.sh --verbose --step "
                      f"{'summarize' if name == 'summarizer' else 'transcribe'}",
                      error=True)
-                return code if code > 0 else 128 - code
+                exit_code = code if code > 0 else 128 - code
+                break
+        if not args.dry_run:
+            status.run_finished(exit_code)
         debug(f"Finished in {time.monotonic() - started:.1f}s")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

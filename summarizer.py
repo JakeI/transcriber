@@ -43,6 +43,7 @@ import time
 from pathlib import Path
 
 from diagnostics import configure, redact
+import status
 
 TRANSCRIPT_PREFIX = "Transcript from "
 SUMMARY_PREFIX = "Summary from "
@@ -639,7 +640,10 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
     taken = set(p.name for p in transcripts_dir.glob("*.md"))
     done = 0
     failed = 0
+    status.step_started("summarize", {"total": len(pending)})
     for t in pending:
+        status.step_progress("summarize", current=t.name, done=done,
+                             total=len(pending))
         started = time.monotonic()
         log(f"summarizing: {t.name}")
         try:
@@ -701,6 +705,9 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
     result(f"summaries: {done}")
     if failed:
         err(f"{failed} summary generation(s) failed; missing summaries can be retried next run")
+    status.step_finished("summarize", ok=not failed,
+                         extra={"done": done, "total": len(pending),
+                                "failed": failed})
     return 1 if failed else 0
 
 

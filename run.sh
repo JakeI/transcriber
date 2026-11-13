@@ -10,7 +10,9 @@
 #
 # run.py is the command-line application. This file only bootstraps its
 # configuration and environment. Use --help for options, --verbose for
-# diagnostics, or no flags for the two Obsidian balloon count lines.
+# diagnostics, --status for the last run's monitoring status, --monitor to
+# serve the status as a tiny local website, or no flags for the two Obsidian
+# balloon count lines.
 set -e
 cd "$(dirname "$0")"
 
@@ -40,6 +42,11 @@ fi
 if [ ! -x "$UV" ]; then
     echo "error: uv not found (looked in PATH and $HOME/.local/bin/uv)" >&2
     exit 1
+fi
+
+if [ "${1:-}" = "--monitor" ]; then
+    shift
+    exec "$UV" run --quiet python -u monitor.py "$@"
 fi
 
 exec "$UV" run --quiet python -u run.py "$@"
