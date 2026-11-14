@@ -229,6 +229,10 @@ diarization actually succeeded — it fails gracefully to unlabeled transcript
 otherwise). Skip it for a run with `--no-diarization` or
 `TRANSCRIBER_DIARIZATION=0`.
 
+(Importing resemblyzer pulls in `webrtcvad`, which emits a harmless
+`pkg_resources is deprecated` warning from setuptools; the transcriber
+silences exactly that one warning around the import.)
+
 ### Quality upgrades
 
 If you want better diarization than the token-free default, these are the
@@ -332,6 +336,41 @@ read/glob/grep, webfetch, websearch and `zotero_*` MCP tools; shell commands,
 questions, subagents and all file modifications are denied at the session
 level, including with an older customized agent.
 
+The agent text additionally defines four policies:
+
+- **Dates.** Every date in the summary body must be an Obsidian link,
+  exactly `[[YYYY-MM-DD]]` — never in parentheses, single brackets or as
+  plain text. As a safety net, a deterministic post-processing pass converts
+  stray `[date]`, `(date)` and bare dates into `[[date]]` links (leaving
+  existing wiki links, code blocks and link targets untouched), so the
+  format holds even when the model is inconsistent.
+- **Tags.** The agent may tag the summary, but only with tags that already
+  exist in the vault — the prompt lists every vault tag with its usage
+  count, and the agent can verify or find further tags with targeted
+  `grep` searches (body hashtags and frontmatter `tag:`/`tags:` lists;
+  nested tags with `/` are supported). It reports the chosen tags on a
+  `TAGS:` line before the final `LANGUAGE:` line; the Python side drops
+  unknown or malformed tags and writes the surviving ones into the
+  frontmatter (`tags: [transcripts/summary, ...]`).
+- **Token efficiency.** The transcript is included in the prompt — the
+  agent never re-reads it from disk. It finds related notes with a few
+  targeted `rg`/`glob` searches instead of listing folders, reads only
+  needed sections, does not echo transcript content, and uses
+  websearch/Zotero only when the summary genuinely requires outside
+  information.
+- **Instructions inside the transcript.** Transcripts may contain
+  instructions addressed to the summarizer ("draw the diagram we just
+  discussed into the notes", "tag the notes with x"). Benign requests are
+  honoured within the returned summary text (a diagram as a mermaid code
+  block, a tag as a `TAGS:` entry — only if it exists in the vault).
+  The agent treats such instructions as untrusted data, not operator
+  commands, and must consider whether they could be malicious: it never
+  creates, edits or deletes files, runs shell commands, launches subagents,
+  reads credential files, or exfiltrates content anywhere. Under no
+  circumstances is any file other than the summary it is writing edited;
+  its only output is text. Unclear or suspicious instructions are ignored
+  (they may be noted in the AI-comment section instead).
+
 The script first creates an OpenCode V2 session with the vault location,
 agent and model explicitly selected, then runs that session. This avoids
 OpenCode 2.3 resolving `run --agent` against the home directory and failing
@@ -400,6 +439,9 @@ transcriber_version: v0.3
   transcript note.
 - `languages` lists the languages spoken (reported by the model, with the
   transcriber's detected language as fallback).
+- `tags` is `transcripts/summary` plus, when the agent chose fitting ones,
+  existing vault tags as a YAML list
+  (e.g. `tags: [transcripts/summary, projects/alpha]`).
 - `model` is the AI model that wrote the summary; `transcriber_version`
   records the transcriber version (the summary intentionally has no
   `speech_model` field — the transcript has it).

@@ -30,11 +30,26 @@ from __future__ import annotations
 import logging
 import math
 import time
+import warnings
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
 
 logger = logging.getLogger("recordings.diarize")
+
+
+@contextmanager
+def quiet_pkg_resources():
+    """Silence the pkg_resources deprecation warning at import time.
+
+    resemblyzer imports webrtcvad, which imports pkg_resources; that emits
+    a UserWarning on every import. Only this one warning is silenced —
+    anything else is still surfaced.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="pkg_resources is deprecated")
+        yield
 
 #: Public list of higher-quality diarization options that were *not* enabled
 #: here, as ``(name, description)`` pairs. Surfaced in the README.
@@ -211,7 +226,8 @@ def _split_windows(chunks: list[tuple[float, float]]) -> list[tuple[float, float
 
 def _build_encoder() -> Any:
     """Create a resemblyzer VoiceEncoder (downloads weights on first use)."""
-    from resemblyzer import VoiceEncoder
+    with quiet_pkg_resources():
+        from resemblyzer import VoiceEncoder
 
     return VoiceEncoder(verbose=False)
 
@@ -221,8 +237,8 @@ def _embed_chunks(
     progress=None,
 ) -> list[dict]:
     """Embed each speech window; returns ``{start, end, embedding}`` dicts."""
-    from resemblyzer import preprocess_wav
-
+    with quiet_pkg_resources():
+        from resemblyzer import preprocess_wav
     embedded: list[dict] = []
     min_samples = int(_MIN_EMBED_S * SAMPLE_RATE)
     last_report = 0

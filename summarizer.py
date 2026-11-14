@@ -51,6 +51,7 @@ TRANSCRIPT_PREFIX = "Transcript from "
 SUMMARY_PREFIX = "Summary from "
 VAULT_EXCLUDE_DIRS = {".obsidian", ".trash", ".git", ".smart-env"}
 MAX_VAULT_PAGES = 6000
+MAX_VAULT_TAGS = 300
 MEETING_SEPARATOR = "<<<NEW-MEETING>>>"
 DEFAULT_AGENT = "transcriber-summary"
 LOG = logging.getLogger("recordings.summarizer")
@@ -106,6 +107,89 @@ def list_vault_pages(vault: Path) -> list[str]:
     return pages
 
 
+def _frontmatter_block(text: str) -> str:
+    """The frontmatter of a note without the --- delimiters ('' if absent)."""
+    if not text.startswith("---"):
+        return ""
+    end = text.find("\n---", 3)
+    if end == -1:
+        return ""
+    return text[3:end]
+
+
+_TAG_NAME = r"[A-Za-z][A-Za-z0-9_/-]*"
+_TAG_NAME_RE = re.compile(_TAG_NAME)
+_BODY_TAG_RE = re.compile(r"(?<![\w#])#(" + _TAG_NAME + r")")
+
+
+def _add_tag(tags: set[str], value: str) -> None:
+    """Add a tag value if it is syntactically valid (leading # allowed)."""
+    tag = value.strip().strip("\"'").lstrip("#").strip()
+    if _TAG_NAME_RE.fullmatch(tag):
+        tags.add(tag)
+
+
+def _frontmatter_tags(block: str) -> set[str]:
+    """Tags from `tag:`/`tags:` frontmatter keys (single value or YAML list)."""
+    tags: set[str] = set()
+    lines = block.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"(?i)^\s*tags?:\s*(.*)$", line)
+        if not m:
+            continue
+        value = m.group(1).strip()
+        if value.startswith("[") and value.endswith("]"):
+            for item in value[1:-1].split(","):
+                _add_tag(tags, item)
+        elif value:
+            _add_tag(tags, value)
+        else:  # YAML multiline list: "- tag" on the following lines
+            for cont in lines[i + 1:]:
+                item = re.match(r"^\s*-\s*(.+?)\s*$", cont)
+                if item:
+                    _add_tag(tags, item.group(1))
+                elif cont.strip():
+                    break
+    return tags
+
+
+def _body_tags(body: str) -> set[str]:
+    """Body hashtags outside code fences (markdown headings cannot match)."""
+    tags: set[str] = set()
+    segments = body.split("```")
+    for i in range(0, len(segments), 2):  # even indices are outside code fences
+        tags.update(m.group(1) for m in _BODY_TAG_RE.finditer(segments[i]))
+    return tags
+
+
+def collect_vault_tags(vault: Path) -> dict[str, int]:
+    """Map every tag in the vault to the number of notes using it.
+
+    Counts body hashtags (not markdown headings, not inside code fences)
+    and `tag:`/`tags:` frontmatter values.  Hidden directories are skipped;
+    unreadable files are ignored.
+    """
+    counts: dict[str, int] = {}
+    if not vault.is_dir():
+        LOG.warning("Vault folder not found: %s", vault)
+        return counts
+    for path in sorted(vault.rglob("*.md")):
+        rel = path.relative_to(vault)
+        if any(part in VAULT_EXCLUDE_DIRS or part.startswith(".")
+               for part in rel.parts[:-1]):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            LOG.debug("Skipping unreadable file while collecting tags: %s", path)
+            continue
+        note_tags = _frontmatter_tags(_frontmatter_block(text))
+        note_tags |= _body_tags(split_frontmatter(text)[1])
+        for tag in note_tags:
+            counts[tag] = counts.get(tag, 0) + 1
+    return counts
+
+
 # ---------------------------------------------------------------------------
 # Transcript parsing
 # ---------------------------------------------------------------------------
@@ -145,9 +229,22 @@ def recorded_date(transcript_path: Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _format_vault_tags(vault_tags: dict[str, int] | None) -> str:
+    """Tag list for the prompt, most used first, capped at MAX_VAULT_TAGS."""
+    if not vault_tags:
+        return "- (none yet)"
+    ordered = sorted(vault_tags, key=lambda tag: (-vault_tags[tag], tag.lower()))
+    lines = [f"- {tag} ({vault_tags[tag]})" for tag in ordered[:MAX_VAULT_TAGS]]
+    if len(ordered) > MAX_VAULT_TAGS:
+        lines.append(f"- (list truncated; {len(ordered) - MAX_VAULT_TAGS} "
+                     "more tags exist)")
+    return "\n".join(lines)
+
+
 def build_prompt(vault_pages: list[str], transcript_body: str,
                  transcript_meta: dict[str, str] | None = None,
-                 zotero: bool = True) -> str:
+                 zotero: bool = True,
+                 vault_tags: dict[str, int] | None = None) -> str:
     """Build the agent prompt.
 
     The agent runs inside the vault with read access to its pages, web
@@ -157,6 +254,7 @@ def build_prompt(vault_pages: list[str], transcript_body: str,
     """
     meta = transcript_meta or {}
     pages = "\n".join(f"- {p}" for p in vault_pages)
+    tags = _format_vault_tags(vault_tags)
     recording_info = "\n".join(
         f"- {key}: {meta[key]}" for key in
         ("recorded", "start_time", "end_time", "duration", "participants",
@@ -269,11 +367,19 @@ link syntax [[YYYY-MM-DD]], and people must be referenced as wiki links
 [[...]] (matching vault page names where possible), never as plain text —
 but only when the link is likely correct.
 
+If existing vault tags (see the tag list at the end of this prompt) fit the
+meeting, add a second-to-last line `TAGS: <comma-separated tags, without
+leading #>` directly before the LANGUAGE line — only tags from that list,
+never invented ones; omit the TAGS line entirely when none fit.
+
 End your entire output with exactly one last line in this format:
 LANGUAGE: <comma-separated ISO 639-1 codes of every language spoken in the meeting, e.g. "de" or "de, en">
 
 Vault pages available for [[...]] links (names only):
 {pages}
+
+Existing vault tags (only these may be used in the TAGS line):
+{tags}
 
 Recording metadata:
 {recording_info or "- (unknown)"}
@@ -304,6 +410,35 @@ def linkify_vault_pages(text: str, vault_pages: list[str]) -> str:
     return "```".join(segments)
 
 
+_DATE = r"\d{4}-\d{2}-\d{2}"
+_DATE_CONTEXT_RE = re.compile(
+    r"\[\[[^\]\n]*\]\]"                # existing wiki link: never touched
+    r"|`[^`\n]*`"                      # inline code: never touched
+    r"|\]\([^)\n]*\)"                  # markdown link target: never touched
+    r"|\[" + _DATE + r"\]"             # [2026-11-13]: delimiters replaced
+    r"|\(" + _DATE + r"\)"             # (2026-11-13): delimiters replaced
+    r"|(?<![\w\[-])" + _DATE + r"(?![\w\]-])"  # bare date: wrapped in [[...]]
+)
+
+
+def normalize_date_links(text: str) -> str:
+    """Convert every date in the body to the Obsidian link [[YYYY-MM-DD]].
+
+    Belt-and-suspenders because the model does not reliably comply.  Dates
+    already inside [[...]] wiki links, in code fences, in inline code, in
+    markdown link targets and inside longer tokens (2026-11-13T09:00,
+    2026-11-130, 12026-11-13, 2026-11-13-14) are left untouched.  Running
+    the function twice equals running it once.
+    """
+    segments = text.split("```")
+    for i in range(0, len(segments), 2):  # even indices are outside code fences
+        segments[i] = _DATE_CONTEXT_RE.sub(
+            lambda m: m.group(0) if m.group(0).startswith(("[[", "`", "]("))
+            else f"[[{m.group(0).strip('[]()')}]]",
+            segments[i])
+    return "```".join(segments)
+
+
 def extract_languages(output: str) -> tuple[list[str], str]:
     """Pull the trailing 'LANGUAGE: de, en' line out of the model output."""
     lines = output.rstrip().splitlines()
@@ -312,6 +447,46 @@ def extract_languages(output: str) -> tuple[list[str], str]:
                  lines[-1].split(":", 1)[1].split(",") if c.strip()]
         return sorted(set(codes)), "\n".join(lines[:-1]).rstrip()
     return [], output
+
+
+def extract_tags(output: str, vault_tags: dict[str, int]) -> tuple[list[str], str]:
+    """Pull the trailing 'TAGS: a, b' line out of the model output.
+
+    The TAGS line, when present, sits directly before the final LANGUAGE
+    line (or is the last line when no LANGUAGE line follows).  Tags are
+    stripped of an optional leading #, deduplicated case-insensitively and
+    validated against the vault's tag list: unknown or malformed tags are
+    dropped (with an INFO log).  When a tag matches a vault tag
+    case-insensitively, the vault's original casing is kept.
+    """
+    lines = output.rstrip().splitlines()
+    index = None
+    if lines and lines[-1].upper().startswith("TAGS:"):
+        index = len(lines) - 1
+    elif (len(lines) >= 2 and lines[-2].upper().startswith("TAGS:")
+          and lines[-1].upper().startswith("LANGUAGE:")):
+        index = len(lines) - 2
+    if index is None:
+        return [], output
+    raw = lines[index].split(":", 1)[1] if ":" in lines[index] else ""
+    vault_by_lower = {tag.lower(): tag for tag in vault_tags}
+    tags: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(","):
+        tag = item.strip().lstrip("#").strip()
+        if not tag:
+            continue
+        if not _TAG_NAME_RE.fullmatch(tag):
+            LOG.info("Dropping malformed tag from TAGS line: %r", tag)
+            continue
+        if tag.lower() in seen:
+            continue
+        if tag.lower() not in vault_by_lower:
+            LOG.info("Dropping tag %r: not an existing vault tag", tag)
+            continue
+        seen.add(tag.lower())
+        tags.append(vault_by_lower[tag.lower()])
+    return tags, "\n".join(lines[:index]).rstrip()
 
 
 def clean_output(raw: str) -> str:
@@ -598,11 +773,21 @@ def build_summary_note(summary_body: str, transcript: Path,
                        day: str | None, languages: list[str],
                        model: str, start_time: str | None = None,
                        end_time: str | None = None,
-                       transcriber_version: str | None = None) -> str:
+                       transcriber_version: str | None = None,
+                       tags: list[str] | None = None) -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     up = f'"[[{day}]]"' if day else ""
     prev = f'"[[{transcript.stem}]]"'
     lang_line = f'languages: [{", ".join(languages)}]' if languages else None
+    tag_line = "tags: transcripts/summary"
+    if tags:
+        merged = ["transcripts/summary"]
+        seen = {"transcripts/summary"}
+        for tag in tags:
+            if tag.lower() not in seen:
+                seen.add(tag.lower())
+                merged.append(tag)
+        tag_line = f"tags: [{', '.join(merged)}]"
     lines = [
         "---",
         "type: recording/summary",
@@ -613,7 +798,7 @@ def build_summary_note(summary_body: str, transcript: Path,
         f"start_time: {start_time}" if start_time else None,
         f"end_time: {end_time}" if end_time else None,
         lang_line,
-        "tags: transcripts/summary",
+        tag_line,
         f"generated: {now}",
         f"model: {model}",
         f"transcriber_version: {transcriber_version}" if transcriber_version else None,
@@ -711,7 +896,8 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
         "phase": "reading vault page names", "weight_unit": "transcript characters",
     })
     vault_pages = list_vault_pages(vault)
-    log(f"vault context: {len(vault_pages)} page names")
+    vault_tags = collect_vault_tags(vault)
+    log(f"vault context: {len(vault_pages)} page names, {len(vault_tags)} tag(s)")
 
     if VERBOSE:
         binary = shutil.which(os.environ.get("OPENCODE_BIN") or "opencode")
@@ -735,6 +921,7 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
     weights = {t: max(1, t.stat().st_size) for t in pending}
     status.update({"summarize": {"total_weight": sum(weights.values()),
                                  "vault_pages": len(vault_pages),
+                                 "vault_tags": len(vault_tags),
                                  "phase": "processing transcripts",
                                  "weight_unit": "transcript bytes"}})
     for t in pending:
@@ -748,7 +935,8 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
             LOG.debug("Transcript body=%s chars; context=%s page names",
                       len(body), len(vault_pages))
             output = call_opencode(
-                build_prompt(vault_pages, body, meta, zotero=zotero),
+                build_prompt(vault_pages, body, meta, zotero=zotero,
+                             vault_tags=vault_tags),
                 model, agent=agent, cwd=cwd)
             status.item_progress("summarize", "validating summary", progress=.95)
             meetings = parse_meetings(clean_output(output))
@@ -762,7 +950,9 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
             if m:
                 day_default = m.group(1)
             for meeting in meetings:
-                languages, body_part = extract_languages(meeting["body"])
+                tags, body_part = extract_tags(meeting["body"], vault_tags)
+                languages, body_part = extract_languages(body_part)
+                body_part = normalize_date_links(body_part)
                 body_part = linkify_vault_pages(body_part, vault_pages)
                 if not languages:
                     LOG.debug("No LANGUAGE line; using transcript language as fallback")
@@ -779,7 +969,7 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
                 note = build_summary_note(
                     body_part, t, day, languages, model,
                     start_time=start_time, end_time=end_time,
-                    transcriber_version=version_str)
+                    transcriber_version=version_str, tags=tags or None)
                 stem = meeting_stem(meeting, t)
                 dest_path = free_variant(transcripts_dir,
                                          sanitize_filename(stem), taken)

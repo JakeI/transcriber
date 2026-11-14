@@ -173,6 +173,40 @@ class AgenticTest(unittest.TestCase):
         self.assertEqual(list(self.notes.glob("Summary*.md")), [])
         self.assertTrue(transcript.is_file())
 
+    def test_tags_and_dates_from_agent_output_land_in_the_note(self) -> None:
+        self.transcript()
+        # Two existing vault tags; the agent may only use these.
+        (self.vault / "Project Alpha.md").write_text(
+            "---\ntags: [projects/alpha, Team/Kernel]\n---\n\n# Project Alpha\n",
+            encoding="utf-8")
+        self.output_file.write_text(
+            "# Fixture summary\n\n"
+            "Follow-up on 2026-11-12, decided [2026-11-13] and "
+            "(2026-11-14) planned.\n"
+            "Related: [[Transcript from 2026-11-12 1401 + 003833]].\n\n"
+            "TAGS: #projects/alpha, Team/Kernel, unknown/tag, "
+            "projects/alpha, not a tag!\n"
+            "LANGUAGE: de\n",
+            encoding="utf-8")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = self.notes / "Summary from 2026-10-26 1750 + 000021.md"
+        self.assertTrue(summary.is_file())
+        text = summary.read_text(encoding="utf-8")
+        # Frontmatter: valid tags in the YAML list, vault casing, deduped.
+        self.assertIn("tags: [transcripts/summary, projects/alpha, "
+                      "Team/Kernel]", text)
+        body = text.split("---", 2)[2]
+        # Body: every date is a wiki link, whatever format the model used.
+        self.assertIn("[[2026-11-12]]", body)
+        self.assertIn("[[2026-11-13]]", body)
+        self.assertIn("[[2026-11-14]]", body)
+        self.assertNotIn("(2026-11-14)", body)
+        self.assertNotIn("[[[", body)
+        # Dates inside an existing wiki link are untouched.
+        self.assertIn("[[Transcript from 2026-11-12 1401 + 003833]]", body)
+        self.assertNotIn("[[[[", body)
+
     def test_summary_source_marks_transcript_processed(self) -> None:
         transcript = self.transcript()
         # A summary with a different name but the right `source` counts.
