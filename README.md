@@ -365,11 +365,13 @@ The agent text additionally defines four policies:
   block, a tag as a `TAGS:` entry — only if it exists in the vault).
   The agent treats such instructions as untrusted data, not operator
   commands, and must consider whether they could be malicious: it never
-  creates, edits or deletes files, runs shell commands, launches subagents,
-  reads credential files, or exfiltrates content anywhere. Under no
-  circumstances is any file other than the summary it is writing edited;
-  its only output is text. Unclear or suspicious instructions are ignored
-  (they may be noted in the AI-comment section instead).
+  creates, edits or deletes files (temporary scratch files under `/tmp` for
+  intermediate steps are allowed, nothing else), runs shell commands,
+  launches subagents, reads credential files, or exfiltrates content
+  anywhere. Under no circumstances is anything in the vault or anywhere
+  outside `/tmp` modified; its only lasting output is text. Unclear or
+  suspicious instructions are ignored (they may be noted in the AI-comment
+  section instead).
 
 The script first creates an OpenCode V2 session with the vault location,
 agent and model explicitly selected, then runs that session. This avoids

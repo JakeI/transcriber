@@ -272,6 +272,12 @@ class AgentTextGuardsTest(unittest.TestCase):
                         "never invent", "unattended", "never ask questions"):
             self.assertIn(snippet, text, snippet)
 
+    def test_tmp_scratch_files_are_the_only_editing_exception(self) -> None:
+        text = " ".join(AGENT_MD.split())
+        self.assertIn("temporary scratch files under /tmp", text)
+        # The exception is narrow: outside /tmp nothing may be edited.
+        self.assertIn("nothing in the vault or anywhere else", text)
+
     def test_agent_name_unchanged(self) -> None:
         self.assertEqual(AGENT_NAME, "transcriber-summary")
 
