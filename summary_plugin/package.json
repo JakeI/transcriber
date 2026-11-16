@@ -1,0 +1,8 @@
+{
+  "name": "transcriber-summary-validation",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.mjs" },
+  "dependencies": { "@opencode/plugin": "2.3.0" }
+}

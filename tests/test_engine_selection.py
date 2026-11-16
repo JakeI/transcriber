@@ -262,6 +262,7 @@ class CliForwardingTest(unittest.TestCase):
         (self.source / "a.m4a").write_bytes(b"not audio")
         self.env = {
             "PATH": "/usr/bin:/bin", "HOME": "/home/dm5635",
+            "XDG_CONFIG_HOME": str(self.root / "config"),
             "TRANSCRIBER_SOURCE": str(self.source),
             "TRANSCRIPTS_DIR": str(self.root / "out"),
             "VAULT_DIR": str(self.root / "vault"),

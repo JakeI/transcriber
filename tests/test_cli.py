@@ -76,6 +76,7 @@ class CLITest(unittest.TestCase):
         self.fake.chmod(0o700)
         self.env = os.environ.copy()
         self.env.update(
+            XDG_CONFIG_HOME=str(self.root / "config"),
             TRANSCRIBER_SOURCE=str(self.source), TRANSCRIPTS_DIR=str(self.notes),
             VAULT_DIR=str(self.vault), TRANSCRIBER_MODEL="tiny",
             TRANSCRIBER_TZ="Europe/Berlin", TRANSCRIBER_LANGUAGE="",
@@ -85,6 +86,7 @@ class CLITest(unittest.TestCase):
             TRANSCRIBER_MONITOR_PORT="18765",
             FAKE_CALLED=str(self.called), FAKE_MODE="success",
         )
+        self.env.pop("TRANSCRIBER_CONFIG", None)
 
     def transcript(self, suffix: str = "00.00.21", body: str = "Private fixture content") -> Path:
         path = self.notes / f"Transcript from 2026-10-26 17.50 + {suffix}.md"
@@ -753,16 +755,19 @@ class CLITest(unittest.TestCase):
         self.transcript()
         self.env = {key: value for key, value in self.env.items()
                     if key.startswith(("TRANSCRIBER_", "OPENCODE_", "FAKE_"))
-                    or key in ("HOME", "TRANSCRIPTS_DIR", "VAULT_DIR",
+                     or key in ("HOME", "XDG_CONFIG_HOME", "TRANSCRIPTS_DIR", "VAULT_DIR",
                                "SUMMARY_MODEL", "SUMMARY_TIMEOUT")}
         self.env["PATH"] = "/usr/bin:/bin"
         result = self.run_cli(launcher=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "transcripts: 0\nsummaries: 1\n")
 
-    def test_launcher_uses_explicit_kit_medium_default(self) -> None:
+    def test_launcher_reads_summary_model_from_yaml(self) -> None:
         self.transcript()
         self.env.pop("SUMMARY_MODEL")
+        config = self.root / "config.yaml"
+        config.write_text("summary:\n  model: kit/alias.medium-local\n")
+        self.env["TRANSCRIBER_CONFIG"] = str(config)
         result = self.run_cli("--step", "summarize", "--verbose", launcher=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("SUMMARY_MODEL=kit/alias.medium-local", result.stderr)

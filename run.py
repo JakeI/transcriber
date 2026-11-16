@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Command-line runner. run.sh supplies configuration and the uv environment.
+"""Command-line runner. User-config YAML supplies settings; run.sh bootstraps uv.
 
 The transcriber and summarizer stay independent processes. Their output is
 streamed, not held until the whole step finishes. Steps run in parallel
@@ -24,6 +24,7 @@ import time
 import traceback
 from pathlib import Path
 
+from config import ConfigError, configured_environment
 from diagnostics import redact
 import status
 from summary_agent import AGENT_MD, NAME as SUMMARY_AGENT_NAME, ensure_agent
@@ -90,9 +91,10 @@ def positive_int(value: str) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="run.sh",
-        description="Transcribe, summarize, then recycle verified recordings older than seven days.",
-        epilog="Folder and model defaults come from environment variables set in run.sh.",
+        description="Transcribe, summarize, and recycle verified recordings according to each source's retention.",
+        epilog="Settings come from the user config.yaml; CLI flags and environment variables override it.",
     )
+    parser.add_argument("--config", type=Path, help="use this YAML configuration file")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("-v", "--verbose", action="store_true",
                         help="show timestamped debug output and error tracebacks")
@@ -111,7 +113,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--summary-model", help="override SUMMARY_MODEL")
     parser.add_argument("--timeout", type=positive_int,
                         help="OpenCode timeout in seconds (overrides SUMMARY_TIMEOUT)")
-    parser.add_argument("--nice", type=int, default=10, metavar="N",
+    parser.add_argument("--nice", type=int, default=None, metavar="N",
                         help="run child steps at niceness N to stay background-friendly "
                              "(0 disables; default: 10)")
     transcriber = parser.add_argument_group("transcription options")
@@ -335,6 +337,19 @@ def show_status(raw: bool = False) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    try:
+        with configured_environment(args.config):
+            return _main(args)
+    except ConfigError as exc:
+        print(f"error: configuration: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace) -> int:
+    if args.nice is None:
+        args.nice = int(os.environ.get("TRANSCRIBER_NICE", "10"))
+    if args.log_file is None and os.environ.get("TRANSCRIBER_LOG_FILE"):
+        args.log_file = Path(os.environ["TRANSCRIBER_LOG_FILE"])
     if args.status:
         return show_status(raw=args.status_json)
     env = os.environ.copy()
@@ -410,7 +425,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.limit is not None:
                 options += ["--limit", str(args.limit)]
             steps.append(("summarizer", options))
-        if not args.no_cleanup:
+        if not args.no_cleanup and (args.step == "cleanup"
+                                    or env.get("TRANSCRIBER_CLEANUP_ENABLED", "1") != "0"):
             options = common.copy()
             if args.tz is not None:
                 options += ["--tz", args.tz]
@@ -578,7 +594,7 @@ def main(argv: list[str] | None = None) -> int:
                             debug(f"Created vault helper file: {created}")
                     except OSError as exc:
                         emit(f"warning: could not create vault helper files: {exc}", error=True)
-                if not args.no_monitor:
+                if not args.no_monitor and env.get("TRANSCRIBER_MONITOR_ENABLED", "1") != "0":
                     try:
                         preferred = (args.monitor_port if args.monitor_port is not None
                                      else int(env.get("TRANSCRIBER_MONITOR_PORT", "8765")))

@@ -18,12 +18,12 @@ Safety rule: existing files are never modified or deleted.  A summary is
 only ever written when the target file does not exist yet; anything already
 in the vault is treated as read-only.
 
-Configuration comes from environment variables (set in run.sh):
+Configuration comes from the user-config YAML; legacy environment overrides:
 - TRANSCRIPTS_DIR  folder with the transcript notes
 - VAULT_DIR        Obsidian vault; the agent runs with it as working directory
 - SUMMARY_MODEL    opencode model in provider/model form
 - SUMMARY_AGENT    opencode agent id to use (default transcriber-summary;
-                   set SUMMARY_AGENT=0 to fall back to a plain one-shot call)
+                    set SUMMARY_AGENT=0 for a default-agent session outside the vault)
 - SUMMARY_ZOTERO   set to 0 to not advertise the Zotero MCP tools in the prompt
 """
 
@@ -46,6 +46,8 @@ from pathlib import Path
 from diagnostics import configure, redact
 import status
 from summary_agent import ensure_agent
+from summary_checker import TOOL_NAME, ensure_checker
+from summary_validation import check_summary, parse_meetings, parse_timestamp, validate_meetings
 
 TRANSCRIPT_PREFIX = "Transcript from "
 SUMMARY_PREFIX = "Summary from "
@@ -80,7 +82,7 @@ def die(msg: str, code: int = 1) -> None:
 def env_path(name: str) -> Path:
     value = os.environ.get(name)
     if not value:
-        die(f"missing configuration: set {name} (usually done in run.sh)")
+        die(f"missing configuration: set the corresponding config.yaml setting or {name}")
     return Path(value)
 
 
@@ -289,10 +291,17 @@ error.
   only.  Link public, relevant websites as plain markdown links.
 {zotero_section}
 ## Output format
-Output ONLY the summary markdown on stdout.  Do not create, write or
-modify any files; the caller writes the note.  Start directly with the
+Output ONLY the summary markdown on stdout.  The caller writes the note;
+only temporary scratch files under /tmp may be created or modified.
+Start directly with the
 "# ..." heading line, no preamble, no closing remarks, no wrapping code
 fence.
+
+Before returning the final response, call {TOOL_NAME} with the complete
+draft in its text argument. Fix the errors it reports (each has a reason,
+meeting/line location and repair hint), then check again. This is a
+read-only syntax checker, not a file-writing tool or a factual verifier.
+Return the checked summary, not analysis about what you intend to write.
 
 A single meeting (the normal case) is one summary with no separators and
 no START/END lines.  ONLY if the transcript clearly contains more than one
@@ -567,7 +576,13 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
             raise ValueError
     except ValueError:
         raise RuntimeError("SUMMARY_TIMEOUT must be a positive number of seconds "
-                           "(set in run.sh, or use --timeout)") from None
+                            "(set summary.timeout_seconds, or use --timeout)") from None
+    try:
+        repairs = int(os.environ.get("SUMMARY_MAX_REPAIR_ATTEMPTS", "2"))
+        if repairs < 0:
+            raise ValueError
+    except ValueError:
+        raise RuntimeError("SUMMARY_MAX_REPAIR_ATTEMPTS must be a nonnegative integer") from None
     if cwd is None:
         workdir = env_path("OPENCODE_WORKDIR").expanduser().resolve()
         for key in ("VAULT_DIR", "TRANSCRIPTS_DIR"):
@@ -575,50 +590,91 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
                 raise RuntimeError("OPENCODE_WORKDIR must be outside the vault")
         workdir.mkdir(parents=True, exist_ok=True)
         cwd = workdir
-    command = [executable, "run", "--model", model]
+    ensure_checker(cwd)
+    started = time.monotonic()
     if agent:
         # OpenCode 2.3's `run --agent` resolves the agent against its default
         # (home) location, even with cwd=vault. Bind the location and agent
         # at session creation, then resume that exact session instead.
         if agent == DEFAULT_AGENT:
             ensure_agent(cwd)
-        provider, separator, model_id = model.partition("/")
-        if not separator:
-            raise RuntimeError("SUMMARY_MODEL must use provider/model syntax")
-        model_id, _, variant = model_id.partition("#")
-        model_ref = {"providerID": provider, "id": model_id}
-        if variant:
-            model_ref["variant"] = variant
-        payload = {
-            "location": {"directory": str(cwd.resolve())},
-            "agent": agent, "model": model_ref,
-            "title": "Transcriber summary",
-            # Enforce read-only behavior even for an older/user-edited agent.
-            "permissions": [
-                {"action": action, "resource": "*", "effect": "deny"}
-                for action in ("edit", "shell", "question", "subagent")
-            ],
-        }
+    provider, separator, model_id = model.partition("/")
+    if not separator:
+        raise RuntimeError("SUMMARY_MODEL must use provider/model syntax")
+    model_id, _, variant = model_id.partition("#")
+    model_ref = {"providerID": provider, "id": model_id}
+    if variant:
+        model_ref["variant"] = variant
+    payload = {
+        "location": {"directory": str(cwd.resolve())},
+        "model": model_ref, "title": "Transcriber summary",
+        # Enforce read-only behavior even for an older/user-edited agent.
+        "permissions": [
+            {"action": action, "resource": "*", "effect": "deny"}
+            for action in ("edit", "shell", "question", "subagent")
+        ] + [{"action": TOOL_NAME, "resource": "*", "effect": "allow"}],
+    }
+    if agent:
+        payload["agent"] = agent
+    try:
         created = subprocess.run(
             [executable, "api", "post", "/api/session", "--data",
              json.dumps(payload)], cwd=str(cwd), capture_output=True,
             text=True, timeout=min(timeout, 30),
         )
-        if created.returncode:
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"OpenCode session setup timed out within the {timeout:g}s summary budget. "
+            "No note was written.") from None
+    if created.returncode:
+        raise RuntimeError(
+            f"Cannot set up OpenCode agent {agent!r} in {cwd}:\n"
+            + tool_error_output(created.stdout, created.stderr))
+    try:
+        session_id = json.loads(created.stdout)["data"]["id"]
+        if not re.fullmatch(r"ses[a-zA-Z0-9_-]+", session_id):
+            raise ValueError("invalid session id")
+    except (ValueError, KeyError, TypeError):
+        raise RuntimeError("OpenCode session setup returned no valid session ID") from None
+    command = [executable, "run", "--session", session_id, "--format", "json"]
+    status.item_progress("summarize", "starting summary agent", progress=.05,
+                         session_id=session_id, agent=agent,
+                         working_directory=str(cwd), model=model)
+    for attempt in range(repairs + 1):
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0:
+            raise RuntimeError(f"OpenCode timed out after {timeout:g}s. No note was written.")
+        output = _opencode_turn(command, prompt, cwd, remaining, timeout)
+        report = check_summary(output)
+        if report["valid"]:
+            return output
+        reasons = "; ".join(
+            f"{issue['message']} ({issue['hint']})" for issue in report["errors"])
+        if attempt == repairs:
             raise RuntimeError(
-                f"Cannot set up OpenCode agent {agent!r} in {cwd}:\n"
-                + tool_error_output(created.stdout, created.stderr))
-        try:
-            session_id = json.loads(created.stdout)["data"]["id"]
-            if not re.fullmatch(r"ses[a-zA-Z0-9_-]+", session_id):
-                raise ValueError("invalid session id")
-        except (ValueError, KeyError, TypeError):
-            raise RuntimeError("OpenCode session setup returned no valid session ID") from None
-        command = [executable, "run", "--session", session_id]
-        status.item_progress("summarize", "starting summary agent", progress=.05,
-                             session_id=session_id, agent=agent,
-                             working_directory=str(cwd), model=model)
-    command += ["--format", "json"]
+                f"OpenCode returned an unusable summary ({reasons}) after "
+                f"{attempt + 1} response(s). No note was written.\n"
+                f"Preview: {redact(output[:400])}")
+        LOG.warning("Summary syntax check failed; requesting correction %s/%s: %s",
+                    attempt + 1, repairs, reasons)
+        status.item_progress("summarize", "requesting summary syntax correction",
+                             progress=.08, repair_attempt=attempt + 1,
+                             validation_errors=report["errors"])
+        prompt = (
+            "Your previous response did not pass the summary syntax checker. "
+            "Use the transcript and verified context already in this session. "
+            "Correct every error below, call transcriber_validate_summary on the "
+            "revised complete draft, and return ONLY the full corrected summary "
+            "markdown (no preamble, analysis or closing remarks). Do not invent "
+            "content or a generic title to hide a failure. If there is no useful "
+            "summary, state that rather than fabricating one.\n"
+            + json.dumps(report, ensure_ascii=False))
+    raise AssertionError("unreachable")
+
+
+def _opencode_turn(command: list[str], prompt: str, cwd: Path,
+                   timeout: float, total_timeout: float) -> str:
+    """One turn; all repair turns share one session and one total deadline."""
     LOG.debug("OpenCode command: %s (prompt supplied on stdin)", shlex.join(command))
     LOG.debug("OpenCode cwd=%s; timeout=%ss; prompt=%s UTF-8 bytes",
               cwd, timeout, len(prompt.encode("utf-8")))
@@ -631,8 +687,7 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
         stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     )
     status.item_progress("summarize", "waiting for summary model", progress=.08,
-                         process_pid=process.pid, timeout_seconds=timeout,
-                         model=model, agent=agent)
+                         process_pid=process.pid, timeout_seconds=total_timeout)
     first = True
     stderr_seen = 0
     try:
@@ -644,7 +699,7 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
                 detail = redact(stderr.strip())[-8000:]
                 LOG.debug("OpenCode timeout: stdout=%s chars; stderr=%s chars",
                           len(stdout), len(stderr))
-                raise RuntimeError(f"OpenCode timed out after {timeout:g}s. "
+                raise RuntimeError(f"OpenCode timed out after {total_timeout:g}s. "
                                    f"Try --timeout with a larger value.\n{detail}")
             try:
                 stdout, stderr = process.communicate(
@@ -680,10 +735,6 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
         detail = tool_error_output(stdout, stderr)
         raise RuntimeError(f"OpenCode exited with {process.returncode}:\n{detail}")
     output = clean_output(parse_opencode_events(stdout))
-    if not output.strip():
-        detail = tool_error_output(output, stderr)
-        raise RuntimeError("OpenCode returned no summary. "
-                           f"No note was written.\n{detail}")
     return output
 
 
@@ -698,59 +749,6 @@ def format_compact_duration(seconds: float) -> str:
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}{m:02d}{s:02d}"
-
-
-def parse_timestamp(value: str) -> dt.datetime | None:
-    """Parse an agent-provided 'YYYY-MM-DD HH:MM' line value."""
-    try:
-        return dt.datetime.fromisoformat(value.strip())
-    except ValueError:
-        return None
-
-
-def parse_meetings(output: str) -> list[dict]:
-    """Split the agent output into meeting parts.
-
-    A single meeting is one part without metadata.  Multi-meeting outputs
-    use the <<<NEW-MEETING>>> separator and each part may start with
-    'START: ...' / 'END: ...' metadata lines, which are removed from the
-    markdown body.
-    """
-    raw_parts = [p for p in re.split(rf"^\s*{re.escape(MEETING_SEPARATOR)}\s*$",
-                                     output, flags=re.MULTILINE) if p.strip()]
-    meetings: list[dict] = []
-    for raw in raw_parts:
-        meeting: dict = {"start": None, "end": None, "body": ""}
-        lines = raw.strip().splitlines()
-        while lines:
-            m = re.match(r"(?i)^\s*START:\s*(.+)$", lines[0])
-            if m:
-                meeting["start"] = parse_timestamp(m.group(1))
-                lines.pop(0)
-                continue
-            m = re.match(r"(?i)^\s*END:\s*(.+)$", lines[0])
-            if m:
-                meeting["end"] = parse_timestamp(m.group(1))
-                lines.pop(0)
-                continue
-            break
-        meeting["body"] = "\n".join(lines).strip()
-        meetings.append(meeting)
-    return meetings
-
-
-def validate_meetings(meetings: list[dict]) -> str | None:
-    """Return an error message if the parsed meetings cannot be written."""
-    if not meetings:
-        return "empty response"
-    for i, meeting in enumerate(meetings, 1):
-        if not re.match(r"^#\s+\S", meeting["body"]):
-            return f"meeting part {i} has no '# title' line"
-        if len(meetings) > 1 and (meeting["start"] is None
-                                  or meeting["end"] is None):
-            return (f"meeting part {i} lacks START/END metadata lines; "
-                    "split summaries must state their times")
-    return None
 
 
 def meeting_stem(meeting: dict, transcript: Path) -> str:
@@ -816,10 +814,11 @@ def build_summary_note(summary_body: str, transcript: Path,
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Generate AI summaries for transcript notes via opencode. "
-                    "Configuration comes from environment variables "
-                    "(see module docstring).")
+                    "Configuration comes from user-config YAML with "
+                    "environment overrides (see README).")
     p.add_argument("--limit", type=int, default=None,
                    help="only summarize the first N pending transcripts")
+    p.add_argument("--config", type=Path, help="use this YAML configuration file")
     p.add_argument("--dry-run", action="store_true",
                    help="only show what would be summarized")
     p.add_argument("--quiet", action="store_true",
@@ -1008,15 +1007,25 @@ def summarize_all(transcripts_dir: Path, vault: Path, model: str,
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    from config import ConfigError, configured_environment
+    try:
+        with configured_environment(args.config):
+            return _main(args)
+    except ConfigError as exc:
+        print(f"error: configuration: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace) -> int:
     global VERBOSE
     VERBOSE = args.verbose
     configure(verbose=args.verbose, quiet=args.quiet)
     if args.timeout is not None:
         os.environ["SUMMARY_TIMEOUT"] = str(args.timeout)
     return summarize_all(env_path("TRANSCRIPTS_DIR"), env_path("VAULT_DIR"),
-                         os.environ.get("SUMMARY_MODEL") or
-                         die("missing configuration: set SUMMARY_MODEL "
-                             "(usually done in run.sh)"),
+                          os.environ.get("SUMMARY_MODEL") or
+                          die("missing configuration: set SUMMARY_MODEL "
+                              "or summary.model in config.yaml"),
                          limit=args.limit, dry_run=args.dry_run)
 
 

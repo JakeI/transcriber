@@ -315,6 +315,7 @@ class RunCliStatusTest(unittest.TestCase):
             path = Path(temp) / "status.json"
             status.update({"run": {"state": "finished", "exit": 0}}, path=path)
             env = {"PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"],
+                   "XDG_CONFIG_HOME": str(Path(temp) / "config"),
                    "TRANSCRIBER_STATUS_FILE": str(path)}
             result = subprocess.run(
                 [sys.executable, str(PROJECT / "run.py"), "--status"],

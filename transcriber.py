@@ -8,7 +8,7 @@ system.  A transcript note belongs to a recording via its frontmatter
 `source` field, so notes are only skipped while they still exist — deleted
 notes are simply recreated on the next run.
 
-Configuration comes from environment variables (set in run.sh):
+Configuration comes from the user-config YAML; legacy environment overrides:
 - TRANSCRIBER_SOURCE   folders to scan for audio files (':'-separated)
 - TRANSCRIPTS_DIR      folder the transcript notes are written to
 - TRANSCRIBER_MODEL    whisper model size (tiny, base, small, medium, large-v3)
@@ -16,7 +16,7 @@ Configuration comes from environment variables (set in run.sh):
 - TRANSCRIBER_LANGUAGE optional forced language code (de, en, ...)
 - TRANSCRIBER_ENGINE  transcription engine: local (faster-whisper, default)
                       or kit (KIT KI-Toolbox hosted API, key in
-                      ~/.config/transcriber/kit-api-key)
+                      the configured kit.api_key_file)
 - TRANSCRIBER_DIARIZATION  set to 0 to skip speaker diarization (default on)
 
 Timestamps: the embedded media `creation_time` is the moment the recording
@@ -78,7 +78,7 @@ def resolve(cli_value: str | None, env_name: str, required: bool = False) -> str
     """CLI flag wins over environment variable; empty values count as unset."""
     value = (cli_value or os.environ.get(env_name) or "").strip() or None
     if required and not value:
-        die(f"missing configuration: set {env_name} (usually done in run.sh)")
+        die(f"missing configuration: set the corresponding config.yaml setting or {env_name}")
     return value
 
 
@@ -705,9 +705,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Transcribe Windows Sound Recorder recordings into "
                     "Obsidian markdown notes. Configuration comes from "
-                    "environment variables (see module docstring).")
+                    "user-config YAML with environment overrides (see README).")
     p.add_argument("--model", default=None,
                    help="override TRANSCRIBER_MODEL")
+    p.add_argument("--config", type=Path, help="use this YAML configuration file")
     p.add_argument("--engine", choices=("local", "kit"), default=None,
                    help="transcription engine: local faster-whisper or the "
                         "KIT KI-Toolbox API (override TRANSCRIBER_ENGINE)")
@@ -736,11 +737,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    from config import ConfigError, configured_environment
+    try:
+        with configured_environment(args.config) as cfg:
+            return _main(args, cfg)
+    except ConfigError as exc:
+        print(f"error: configuration: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace, cfg) -> int:
     global VERBOSE
     VERBOSE = args.verbose
     configure(verbose=args.verbose, quiet=args.quiet)
 
-    source = resolve(None, "TRANSCRIBER_SOURCE", required=True)
     dest = Path(resolve(None, "TRANSCRIPTS_DIR", required=True))
     model_name = resolve(args.model, "TRANSCRIBER_MODEL", required=True)
     engine = (resolve(args.engine, "TRANSCRIBER_ENGINE") or "local").lower()
@@ -750,10 +760,10 @@ def main(argv: list[str] | None = None) -> int:
     tz_name = resolve(args.tz, "TRANSCRIBER_TZ", required=True)
     language = resolve(args.language, "TRANSCRIBER_LANGUAGE")
 
-    # TRANSCRIBER_SOURCE may contain several folders, separated by ':'.
-    sources = [Path(p) for p in source.split(":") if p.strip()]
+    # YAML preserves paths containing colons, including native Windows paths.
+    sources = [source.path for source in cfg.recording_sources(os.environ)]
     if not sources:
-        die("no recordings folders configured in TRANSCRIBER_SOURCE")
+        die("no recording folders configured in config.yaml sources or TRANSCRIBER_SOURCE")
     if not args.dry_run:
         dest.mkdir(parents=True, exist_ok=True)
     try:
@@ -802,12 +812,6 @@ def main(argv: list[str] | None = None) -> int:
         result("transcripts: 0")
         return 0
 
-    if engine == "local":
-        try:
-            import faster_whisper  # noqa: F401  (only check availability)
-        except ImportError:
-            die("faster-whisper is not installed. Run: uv sync")
-
     taken = set(notes)
     version_str = version()
     transcribed = 0
@@ -835,6 +839,12 @@ def main(argv: list[str] | None = None) -> int:
         started = time.monotonic()
         log(f"transcribing: {f.name} ({app})")
         try:
+            from audio_check import check_audio
+            status.item_progress("transcribe", "checking for empty audio", progress=0)
+            empty_reason = check_audio(f)
+            if empty_reason:
+                raise RuntimeError(f"Empty recording: {empty_reason}; "
+                                   "transcription skipped; no note was written")
             meta = metadata.get(f) or probe_metadata(f, tz)
             if meta.duration is None:
                 LOG.warning("No duration detected for %s, using 0", f.name)
@@ -855,7 +865,8 @@ def main(argv: list[str] | None = None) -> int:
             status.item_progress("transcribe", "hashing recording", progress=.01)
             recording_hash = sha256_file(f)
             body, detected, speech_model, participants = transcribe(
-                f, model_name, language, args.timestamps, engine,
+                f, model_name, language,
+                args.timestamps or os.environ.get("TRANSCRIBER_TIMESTAMPS", "0") == "1", engine,
                 diarization=not args.no_diarization
                 and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0",
                 duration=meta.duration,

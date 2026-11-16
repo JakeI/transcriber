@@ -29,6 +29,20 @@ if sys.argv[1:4] == ["api", "post", "/api/session"]:
     sys.exit(0)
 prompt = sys.stdin.read()
 Path(os.environ["FAKE_ARGS"]).write_text(" ".join(sys.argv[1:]) + f"\nstdin={len(prompt)}")
+if os.environ.get("FAKE_REPAIR"):
+    import time
+    trace = Path(os.environ["FAKE_ARGS"] + "-turns")
+    turns = json.loads(trace.read_text()) if trace.exists() else []
+    turns.append({"argv": sys.argv[1:], "prompt": prompt})
+    trace.write_text(json.dumps(turns))
+    time.sleep(float(os.environ.get("FAKE_TURN_DELAY", "0")))
+    if len(turns) == 1 or os.environ["FAKE_REPAIR"] == "always":
+        print("Now I have strong context. Let me confirm who is present.")
+    else:
+        assert "title" in prompt.lower() and "hint" in prompt
+        assert "<<<TRANSCRIPT" not in prompt  # reuse the session, not the whole prompt
+        print("# Corrected fixture summary\n\nA useful summary.\nLANGUAGE: en")
+    sys.exit(0)
 if "FAIL_THIS_REQUEST" in prompt:
     sys.exit(7)
 output_file = os.environ.get("FAKE_OUTPUT")
@@ -58,6 +72,7 @@ class AgenticTest(unittest.TestCase):
         self.output_file = self.root / "opencode-output"
         self.env = {
             "PATH": "/usr/bin:/bin", "HOME": os.environ["HOME"],
+            "XDG_CONFIG_HOME": str(self.root / "config"),
             "TRANSCRIPTS_DIR": str(self.notes), "VAULT_DIR": str(self.vault),
             "SUMMARY_MODEL": "kit/fake", "SUMMARY_TIMEOUT": "20",
             "OPENCODE_BIN": str(self.fake), "OPENCODE_WORKDIR": str(self.root / "w"),
@@ -115,6 +130,43 @@ class AgenticTest(unittest.TestCase):
         result = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(path.read_text(), original)
+
+    def test_invalid_response_gets_precise_feedback_in_the_same_session(self) -> None:
+        self.transcript()
+        self.env["FAKE_REPAIR"] = "once"
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        import json
+        turns = json.loads(Path(str(self.args_file) + "-turns").read_text())
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[0]["argv"], turns[1]["argv"])
+        self.assertIn("--session", turns[1]["argv"])
+        self.assertIn("hint", turns[1]["prompt"])
+        self.assertIn("line", turns[1]["prompt"])
+        self.assertIn("Corrected fixture summary", next(self.notes.glob("Summary*.md")).read_text())
+        setup = json.loads(Path(str(self.args_file) + "-setup").read_text())
+        self.assertIn({"action": "transcriber_validate_summary", "resource": "*",
+                       "effect": "allow"}, setup["permissions"])
+
+    def test_persistent_invalid_response_exhausts_bounded_repairs_without_a_note(self) -> None:
+        self.transcript()
+        self.env.update(FAKE_REPAIR="always", SUMMARY_MAX_REPAIR_ATTEMPTS="2")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        import json
+        turns = json.loads(Path(str(self.args_file) + "-turns").read_text())
+        self.assertEqual(len(turns), 3)
+        self.assertIn("No note was written", result.stdout)
+        self.assertIn("title", result.stdout)
+        self.assertEqual(list(self.notes.glob("Summary*.md")), [])
+
+    def test_all_repair_turns_share_the_timeout_budget(self) -> None:
+        self.transcript()
+        self.env.update(FAKE_REPAIR="always", FAKE_TURN_DELAY="0.4", SUMMARY_TIMEOUT="0.6")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("timed out after 0.6s", result.stdout)
+        self.assertEqual(list(self.notes.glob("Summary*.md")), [])
 
     def test_single_summary_carries_times_and_version(self) -> None:
         self.transcript()

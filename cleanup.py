@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Recycle old recordings only after verifying their transcript and linked summaries."""
+"""Recycle old recordings only after verifying their transcript and linked summaries.
+
+Retention is per recording source: a ``config.RecordingSource`` carries its
+own ``trash_after_days`` (``None`` disables recycling for that source), while
+legacy plain ``Path`` sources keep the seven-day default (``AGE``).  Each
+recording is compared against its own source's cutoff, and that same cutoff
+is revalidated natively by the Windows recycle step.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +23,7 @@ import re
 import sys
 from zoneinfo import ZoneInfo
 
+from config import ConfigError, RecordingSource, load_config
 from diagnostics import configure, redact
 from recording_identity import fingerprint, sha256_file
 import status
@@ -25,7 +33,53 @@ from windows_trash import recycle_recording
 
 LOG = logging.getLogger("recordings.cleanup")
 AGE = timedelta(days=7)
+#: Retention in days for legacy ``Path`` sources without a configured policy.
+DEFAULT_RETENTION_DAYS = AGE / timedelta(days=1)
 HASH = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def retention_cutoff(now: datetime, days: float) -> datetime:
+    """Return ``now - days``; invalid or overflowing retentions fail closed."""
+    if (isinstance(days, bool) or not isinstance(days, (int, float))
+            or not math.isfinite(days) or days <= 0):
+        raise ValueError(
+            f"retention must be a positive finite number of days (got {days!r})")
+    try:
+        return now - timedelta(days=days)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"retention {days!r} days cannot produce a cutoff: {exc}") from exc
+
+
+def source_policies(sources: list[Path | RecordingSource]) -> dict[Path, RecordingSource]:
+    """Normalize sources to per-folder retention policies keyed by absolute path.
+
+    Legacy ``Path`` entries keep the seven-day default.  When the same folder
+    appears more than once, a disabled source wins outright; otherwise the
+    longest retention wins, so deduplication can never bypass a policy.
+    Paths stay logical (``Path.absolute()``, never ``resolve()``): normalizing
+    symlinks must not hide the symlink veto.
+    """
+    policies: dict[Path, RecordingSource] = {}
+    for source in sources:
+        if isinstance(source, RecordingSource):
+            entry = RecordingSource(Path(source.path).absolute(), source.trash_after_days)
+        else:
+            entry = RecordingSource(Path(source).absolute(), DEFAULT_RETENTION_DAYS)
+        current = policies.get(entry.path)
+        if current is None or entry.trash_after_days is None:
+            policies[entry.path] = entry  # first policy seen, or disabled wins
+        elif (current.trash_after_days is not None
+                and entry.trash_after_days > current.trash_after_days):
+            policies[entry.path] = entry  # longest retention wins
+    return policies
+
+
+def retention_window(days: float | None) -> str:
+    """Human-readable retention window text, never a hard-coded age."""
+    if days is None:
+        return "the configured retention window"
+    number = float(days)
+    return f"the {int(number) if number.is_integer() else repr(number)}-day retention window"
 
 
 @dataclass
@@ -149,6 +203,9 @@ class Decision:
     transcript: Note | None = None
     summaries: list[Note] = field(default_factory=list)
     checks: dict = field(default_factory=dict)
+    source: Path | None = None
+    retention_days: float | None = None
+    cutoff: datetime | None = None
 
     def keep(self, code: str, reason: str):
         self.action = "kept"
@@ -160,22 +217,27 @@ class Decision:
             "file": str(self.path), "action": self.action, "reason": self.reason,
             "reason_code": self.code, "bytes": self.size, "checks": self.checks,
             "sha256": self.digest,
+            "source": str(self.source) if self.source else None,
+            "retention_days": self.retention_days,
+            "cutoff": self.cutoff.isoformat() if self.cutoff else None,
             "transcript": str(self.transcript.path) if self.transcript else None,
             "summaries": [str(note.path) for note in self.summaries],
         }
 
 
 def evaluate(path: Path, transcripts: dict, summaries: dict, tz: ZoneInfo,
-             cutoff: datetime, vault: Path | None = None, progress=None) -> Decision:
+             cutoff: datetime, vault: Path | None = None, progress=None,
+             source: Path | None = None,
+             retention_days: float | None = None) -> Decision:
     """Cheap names/times first, then the complete hash, then linked summaries."""
-    decision = Decision(path)
+    decision = Decision(path, source=source, retention_days=retention_days, cutoff=cutoff)
     if path.is_symlink():
         return decision.keep("symlink", "Recording is a symlink")
     stat = path.stat()
     decision.signature, decision.size = fingerprint(stat), stat.st_size
     decision.checks["old_modification_time"] = stat.st_mtime < cutoff.timestamp()
     if not decision.checks["old_modification_time"]:
-        return decision.keep("too_recent", "Modified within the last seven days")
+        return decision.keep("too_recent", f"Modified within {retention_window(retention_days)}")
     candidates = transcripts.get(path.name, [])
     decision.checks["source_filename"] = bool(candidates)
     if not candidates:
@@ -188,7 +250,8 @@ def evaluate(path: Path, transcripts: dict, summaries: dict, tz: ZoneInfo,
         return decision.keep("metadata_unavailable", "Recording date/duration could not be verified")
     decision.checks["old_recording_end"] = meta.ended_at < cutoff
     if not decision.checks["old_recording_end"]:
-        return decision.keep("too_recent", "Recording ended within the last seven days")
+        return decision.keep("too_recent",
+                             f"Recording ended within {retention_window(retention_days)}")
     candidates = [note for note in candidates if matching_times(note, meta)]
     decision.checks["transcript_times_and_name"] = bool(candidates)
     if not candidates:
@@ -273,29 +336,60 @@ def record_decision(decision: Decision) -> None:
     status.modify(change)
 
 
-def clean_recordings(sources: list[Path], notes: Path, tz: ZoneInfo, *,
+def clean_recordings(sources: list[Path | RecordingSource], notes: Path, tz: ZoneInfo, *,
                      vault: Path | None = None, dry_run: bool = False,
                      now: datetime | None = None) -> int:
-    cutoff = (now or datetime.now(timezone.utc)) - AGE
-    recordings = sorted({path.absolute() for source in sources if source.is_dir()
-                         for path in source.iterdir()
-                         if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS})
+    """Recycle recordings per source policy; legacy ``Path`` lists still work.
+
+    Every recording is compared against its own source's cutoff, and that
+    same cutoff is passed to the native recycle step for revalidation.
+    Sources with ``trash_after_days=None`` are still scanned, but every file
+    is kept with ``retention_disabled`` and never hashed, probed or recycled.
+    """
+    current = now or datetime.now(timezone.utc)
+    policies = source_policies(sources)
+    # Validate every retention before scanning or writing any status: a bad
+    # age must fail closed with no actions at all.
+    cutoffs = {path: None if source.trash_after_days is None
+               else retention_cutoff(current, source.trash_after_days)
+               for path, source in policies.items()}
+    owners: dict[Path, Path] = {}
+    for folder, source in policies.items():
+        if not source.path.is_dir():
+            continue
+        for path in source.path.iterdir():
+            if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
+                owners[path.absolute()] = folder
+    recordings = sorted(owners)
+    enabled = {path: cutoff for path, cutoff in cutoffs.items() if cutoff is not None}
     transcripts, summaries = index_notes(notes)
     if not dry_run:
         status.step_started("cleanup", {
-            "total": len(recordings), "cutoff": cutoff.isoformat(),
+            "total": len(recordings),
+            "cutoff": min(enabled.values()).isoformat() if enabled else None,
+            "cutoffs": {str(path): cutoff.isoformat() for path, cutoff in enabled.items()},
             "phase": "checking recording evidence", "recycled": 0, "kept": 0,
             "decisions": [], "bytes_recycled": 0, "weight_unit": "recordings",
         })
     recycled = failed = 0
     for path in recordings:
+        folder = owners[path]
+        policy = policies[folder]
+        cutoff = cutoffs[folder]
         if not dry_run:
-            status.item_started("cleanup", path.name, recording=str(path))
+            status.item_started("cleanup", path.name, recording=str(path),
+                                source=str(folder))
         report_progress = (None if dry_run else
                            lambda phase, **details: status.item_progress("cleanup", phase, **details))
-        decision = Decision(path)
+        decision = Decision(path, source=folder, retention_days=policy.trash_after_days,
+                            cutoff=cutoff)
         try:
-            decision = evaluate(path, transcripts, summaries, tz, cutoff, vault, report_progress)
+            if policy.trash_after_days is None:
+                decision.keep("retention_disabled", "Recycling is disabled for this source")
+            else:
+                decision = evaluate(path, transcripts, summaries, tz, cutoff, vault,
+                                    report_progress, source=folder,
+                                    retention_days=policy.trash_after_days)
             if decision.action == "eligible":
                 if not evidence_unchanged(decision):
                     decision.keep("changed", "Recording or transcript/summary changed; recording kept")
@@ -343,14 +437,46 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--tz", help="override TRANSCRIBER_TZ")
+    parser.add_argument("--config", help="path to config.yaml (default: TRANSCRIBER_CONFIG, "
+                                         "then the platform default config location)")
     args = parser.parse_args(argv)
     configure(verbose=args.verbose, quiet=args.quiet)
-    if not os.environ.get("TRANSCRIBER_SOURCE") or not os.environ.get("TRANSCRIPTS_DIR"):
-        parser.error("set TRANSCRIBER_SOURCE and TRANSCRIPTS_DIR (usually done in run.sh)")
-    sources = [Path(part).expanduser() for part in os.environ["TRANSCRIBER_SOURCE"].split(":") if part]
-    return clean_recordings(sources, Path(os.environ["TRANSCRIPTS_DIR"]),
-                            ZoneInfo(args.tz or os.environ.get("TRANSCRIBER_TZ", "UTC")),
-                            vault=Path(os.environ["VAULT_DIR"]) if os.environ.get("VAULT_DIR") else None,
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        parser.error(f"invalid configuration: {exc}")
+    environ = cfg.environment(os.environ)
+    # The YAML config only fills gaps: variables already present in the
+    # environment (usually set by run.py) keep overriding it.
+    for key, value in environ.items():
+        os.environ.setdefault(key, value)
+
+    def setting(key: str) -> str:
+        """Effective value: config-resolved first, then the raw environment.
+
+        ``Config.environment`` omits keys the configuration does not manage
+        (e.g. TRANSCRIPTS_DIR when no config file sets it), so legacy
+        env-only invocations must fall back to the process environment.
+        """
+        return environ.get(key) or os.environ.get(key) or ""
+
+    # run.cleanup is normally gated by run.py; a directly invoked cleanup
+    # respects the same global switch instead of acting against it.
+    if environ.get("TRANSCRIBER_CLEANUP_ENABLED", "1") == "0":
+        print("cleanup is disabled by configuration (run.cleanup: false); nothing to do",
+              flush=True)
+        return 0
+    sources = list(cfg.recording_sources(os.environ))
+    if not sources or not setting("TRANSCRIPTS_DIR"):
+        parser.error("no recording sources or transcripts dir: configure sources and "
+                     "transcripts_dir (or set TRANSCRIBER_SOURCE and TRANSCRIPTS_DIR)")
+    tz_name = args.tz or environ.get("TRANSCRIBER_TZ", "UTC")
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception as exc:
+        parser.error(f"invalid time zone {tz_name!r}: {exc}")
+    return clean_recordings(sources, Path(setting("TRANSCRIPTS_DIR")), tz,
+                            vault=Path(setting("VAULT_DIR")) if setting("VAULT_DIR") else None,
                             dry_run=args.dry_run)
 
 

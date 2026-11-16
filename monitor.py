@@ -202,10 +202,15 @@ def render_view(data: dict) -> str:
             model = info.get("model") or run.get("summary_model") or (info.get("item") or {}).get("model")
             sections.append(f'<p class="summary-model">Summary model: <code>{esc(model)}</code></p>')
         if step == "cleanup":
+            # Per-source retention: only highlight the split when sources differ.
+            cutoffs = {key: value for key, value in (info.get("cutoffs") or {}).items()
+                       if value != info.get("cutoff")}
+            per_source = "; ".join(f"{key}: {value}" for key, value in sorted(cutoffs.items()))
             sections.append(
                 '<p>Windows Recycle Bin only · requires verified age, transcript times/name, '
                 'SHA-256 and linked summaries.</p>'
                 + details([("Older than", info.get("cutoff")),
+                           ("Per-source cutoffs", per_source),
                            ("Audio recycled", memory(info.get("bytes_recycled", 0)))]))
         if info.get("reason"):
             sections.append(f'<p class="muted">{esc(info["reason"])}</p>')
@@ -465,11 +470,24 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    from config import ConfigError, configured_environment
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int,
-                        default=int(os.environ.get("TRANSCRIBER_MONITOR_PORT", "8765")))
-    args = parser.parse_args()
+    parser.add_argument("--config", type=Path, help="use this YAML configuration file")
+    parser.add_argument("--port", type=int, default=None)
+    args = parser.parse_args(argv)
+    try:
+        with configured_environment(args.config):
+            return _main(args)
+    except ConfigError as exc:
+        parser.error(f"configuration: {exc}")
+
+
+def _main(args: argparse.Namespace) -> int:
+    if args.port is None:
+        args.port = int(os.environ.get("TRANSCRIBER_MONITOR_PORT", "8765"))
+    if not 0 <= args.port <= 65535:
+        raise ValueError("monitor port must be between 0 and 65535")
     Handler.status_path = str(status.status_file())
     server = HTTPServer(("127.0.0.1", args.port), Handler)
     print(f"http://localhost:{server.server_address[1]}", flush=True)

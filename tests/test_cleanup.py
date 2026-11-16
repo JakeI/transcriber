@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import cleanup
+import config
 import status
 import summarizer
 import transcriber
@@ -23,32 +24,45 @@ NOW = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
 END = NOW - timedelta(days=12)
 
 
+def build_recording_fixture(root: Path) -> dict:
+    """Create one synthetic recording with a verified transcript and summary."""
+    recordings = root / "recordings"
+    notes = root / "vault" / "transcriptions"
+    recordings.mkdir()
+    notes.mkdir(parents=True)
+    audio = recordings / "synthetic.mp3"
+    audio.write_bytes(b"synthetic recording bytes")
+    os.utime(audio, (END.timestamp(), END.timestamp()))
+    meta = transcriber.Meta(60, END - timedelta(seconds=60), END)
+    stem = transcriber.note_stem(meta.started_at, 60, END)
+    transcript = notes / (stem + ".md")
+    transcript.write_text(transcriber.build_note(
+        "Synthetic recording", "Synthetic transcript content.", audio,
+        "fixture", meta.started_at, meta.ended_at, "2026-11-13 12:00",
+        "00:01:00", "test", "kit/test", "en",
+        recording_sha256=hashlib.sha256(audio.read_bytes()).hexdigest(),
+        recording_size_bytes=audio.stat().st_size,
+        recording_duration_seconds=60))
+    summary = notes / "Summary from synthetic meeting.md"
+    summary.write_text(summarizer.build_summary_note(
+        "# Synthetic meeting\n\nA valid summary.", transcript,
+        END.strftime("%Y-%m-%d"), ["en"], "kit/test"))
+    return {"recordings": recordings, "notes": notes, "audio": audio,
+            "meta": meta, "transcript": transcript, "summary": summary}
+
+
 class CleanupSafetyTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir="/tmp/opencode", prefix="cleanup-test-")
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.recordings = self.root / "recordings"
-        self.notes = self.root / "vault" / "transcriptions"
-        self.recordings.mkdir()
-        self.notes.mkdir(parents=True)
-        self.audio = self.recordings / "synthetic.mp3"
-        self.audio.write_bytes(b"synthetic recording bytes")
-        os.utime(self.audio, (END.timestamp(), END.timestamp()))
-        self.meta = transcriber.Meta(60, END - timedelta(seconds=60), END)
-        stem = transcriber.note_stem(self.meta.started_at, 60, END)
-        self.transcript = self.notes / (stem + ".md")
-        self.transcript.write_text(transcriber.build_note(
-            "Synthetic recording", "Synthetic transcript content.", self.audio,
-            "fixture", self.meta.started_at, self.meta.ended_at, "2026-11-13 12:00",
-            "00:01:00", "test", "kit/test", "en",
-            recording_sha256=hashlib.sha256(self.audio.read_bytes()).hexdigest(),
-            recording_size_bytes=self.audio.stat().st_size,
-            recording_duration_seconds=60))
-        self.summary = self.notes / "Summary from synthetic meeting.md"
-        self.summary.write_text(summarizer.build_summary_note(
-            "# Synthetic meeting\n\nA valid summary.", self.transcript,
-            END.strftime("%Y-%m-%d"), ["en"], "kit/test"))
+        fixture = build_recording_fixture(self.root)
+        self.recordings = fixture["recordings"]
+        self.notes = fixture["notes"]
+        self.audio = fixture["audio"]
+        self.meta = fixture["meta"]
+        self.transcript = fixture["transcript"]
+        self.summary = fixture["summary"]
         self.env = patch.dict(os.environ, {"TRANSCRIBER_STATUS_FILE": str(self.root / "status.json")})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -264,3 +278,268 @@ class WindowsTrashBoundaryTest(unittest.TestCase):
                         windows_trash.recycle_recording(path, "a" * 64, 123, NOW)
                 self.assertEqual(called.call_count, 1)
                 path.unlink.assert_not_called()
+
+
+class PerSourceRetentionTest(unittest.TestCase):
+    """Per-source retention: policies, duplicates, disabled sources, bad ages."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp/opencode", prefix="cleanup-policy-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        fixture = build_recording_fixture(self.root)
+        self.recordings = fixture["recordings"]
+        self.notes = fixture["notes"]
+        self.audio = fixture["audio"]
+        self.meta = fixture["meta"]
+        self.transcript = fixture["transcript"]
+        self.summary = fixture["summary"]
+        self.env = patch.dict(os.environ, {"TRANSCRIBER_STATUS_FILE": str(self.root / "status.json")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def clean(self, sources, dry_run=False):
+        with patch.object(cleanup, "probe_metadata", return_value=self.meta), \
+             contextlib.redirect_stdout(io.StringIO()):
+            return cleanup.clean_recordings(sources, self.notes, ZoneInfo("UTC"),
+                                            vault=self.notes.parent, now=NOW,
+                                            dry_run=dry_run)
+
+    def test_policy_resolution_rules(self):
+        folder = Path("/tmp/opencode/policy-folder")
+        legacy = cleanup.source_policies([folder])[folder]
+        self.assertEqual(legacy.trash_after_days, 7.0)
+        self.assertEqual(legacy.path, folder.absolute())
+        for sources, expected in (
+            ((config.RecordingSource(folder, 3.0), config.RecordingSource(folder, 30.0)), 30.0),
+            ((config.RecordingSource(folder, 30.0), config.RecordingSource(folder, 3.0)), 30.0),
+            ((config.RecordingSource(folder, 3.0), config.RecordingSource(folder, None)), None),
+            ((config.RecordingSource(folder, None), config.RecordingSource(folder, 3.0)), None),
+            ((folder, config.RecordingSource(folder, 3.0)), 7.0),
+            ((folder, config.RecordingSource(folder, None)), None),
+        ):
+            with self.subTest(sources=repr(sources)):
+                policy = cleanup.source_policies(list(sources))[folder]
+                self.assertEqual(policy.trash_after_days, expected)
+
+    def test_longer_retention_keeps_file_that_default_age_would_recycle(self):
+        with patch.object(cleanup, "recycle_recording") as recycle:
+            self.assertEqual(self.clean([config.RecordingSource(self.recordings, 30.0)]), 0)
+        recycle.assert_not_called()
+        self.assertTrue(self.audio.exists())
+        data = status.read()["cleanup"]
+        self.assertEqual(data["kept"], 1)
+        decision = data["decisions"][0]
+        self.assertEqual(decision["reason_code"], "too_recent")
+        self.assertEqual(decision["retention_days"], 30.0)
+        self.assertEqual(decision["source"], str(self.recordings))
+        self.assertEqual(decision["cutoff"], (NOW - timedelta(days=30)).isoformat())
+
+    def test_shorter_retention_recycles_with_per_file_native_cutoff(self):
+        with patch.object(cleanup, "recycle_recording") as recycle:
+            self.assertEqual(self.clean([config.RecordingSource(self.recordings, 10.0)]), 0)
+        recycle.assert_called_once()
+        path, digest, size, cutoff = recycle.call_args.args
+        self.assertEqual(path, self.audio)
+        self.assertEqual(cutoff, NOW - timedelta(days=10))
+        data = status.read()["cleanup"]
+        self.assertEqual(data["recycled"], 1)
+        self.assertEqual(data["decisions"][0]["retention_days"], 10.0)
+        self.assertEqual(data["decisions"][0]["cutoff"], (NOW - timedelta(days=10)).isoformat())
+
+    def test_disabled_source_stays_scanned_but_never_probed_hashed_or_recycled(self):
+        with patch.object(cleanup, "recycle_recording") as recycle, \
+             patch.object(cleanup, "probe_metadata") as probed, \
+             patch.object(cleanup, "sha256_file") as hashed:
+            self.assertEqual(self.clean([config.RecordingSource(self.recordings, None)]), 0)
+        for mock in (recycle, probed, hashed):
+            mock.assert_not_called()
+        self.assertTrue(self.audio.exists())
+        data = status.read()["cleanup"]
+        self.assertEqual(data["kept"], 1)
+        decision = data["decisions"][0]
+        self.assertEqual(decision["action"], "kept")
+        self.assertEqual(decision["reason_code"], "retention_disabled")
+        self.assertIsNone(decision["retention_days"])
+        self.assertIsNone(decision["cutoff"])
+
+    def test_disabled_policy_wins_over_conflicting_duplicates(self):
+        for order in ([config.RecordingSource(self.recordings, 1.0),
+                       config.RecordingSource(self.recordings, None)],
+                      [config.RecordingSource(self.recordings, None),
+                       config.RecordingSource(self.recordings, 1.0)]):
+            with self.subTest(order=[s.trash_after_days for s in order]):
+                with patch.object(cleanup, "recycle_recording") as recycle, \
+                     patch.object(cleanup, "probe_metadata") as probed:
+                    self.assertEqual(self.clean(order), 0)
+                recycle.assert_not_called()
+                probed.assert_not_called()
+                self.assertEqual(status.read()["cleanup"]["decisions"][0]["reason_code"],
+                                 "retention_disabled")
+
+    def test_longest_retention_wins_over_conflicting_duplicates(self):
+        for order in ([config.RecordingSource(self.recordings, 1.0),
+                       config.RecordingSource(self.recordings, 30.0)],
+                      [config.RecordingSource(self.recordings, 30.0),
+                       config.RecordingSource(self.recordings, 1.0)]):
+            with self.subTest(order=[s.trash_after_days for s in order]):
+                with patch.object(cleanup, "recycle_recording") as recycle:
+                    self.assertEqual(self.clean(order), 0)
+                recycle.assert_not_called()
+                self.assertEqual(status.read()["cleanup"]["decisions"][0]["retention_days"], 30.0)
+
+    def test_legacy_path_entries_keep_the_seven_day_default(self):
+        with patch.object(cleanup, "recycle_recording") as recycle:
+            self.assertEqual(self.clean([self.recordings]), 0)
+        recycle.assert_called_once()
+        _, _, _, cutoff = recycle.call_args.args
+        self.assertEqual(cutoff, NOW - cleanup.AGE)
+        decision = status.read()["cleanup"]["decisions"][0]
+        self.assertEqual(decision["retention_days"], 7.0)
+        self.assertEqual(decision["cutoff"], (NOW - cleanup.AGE).isoformat())
+
+    def test_legacy_path_and_configured_duplicate_are_resolved_conservatively(self):
+        # The same folder as a legacy Path (7 days) and a 3-day policy: the
+        # longest retention wins, so deduplication cannot shorten a policy.
+        with patch.object(cleanup, "recycle_recording") as recycle:
+            self.assertEqual(self.clean([self.recordings,
+                                         config.RecordingSource(self.recordings, 3.0)]), 0)
+        recycle.assert_called_once()
+        decision = status.read()["cleanup"]["decisions"][0]
+        self.assertEqual(decision["retention_days"], 7.0)
+
+    def test_invalid_retention_fails_closed_without_any_action(self):
+        for bad in (0, -3, "ten", True, float("nan"), float("inf"), float("-inf"), 10 ** 300):
+            with self.subTest(bad=bad):
+                with patch.object(cleanup, "recycle_recording") as recycle, \
+                     patch.object(cleanup, "probe_metadata") as probed:
+                    with self.assertRaises(ValueError):
+                        self.clean([config.RecordingSource(self.recordings, bad)])
+                recycle.assert_not_called()
+                probed.assert_not_called()
+                self.assertFalse((self.root / "status.json").exists())
+                self.assertTrue(self.audio.exists())
+
+
+class CleanupConfigCliTest(unittest.TestCase):
+    """Direct cleanup.py runs driven by --config (YAML sources and retention)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp/opencode", prefix="cleanup-config-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        fixture = build_recording_fixture(self.root)
+        self.recordings = fixture["recordings"]
+        self.notes = fixture["notes"]
+        self.audio = fixture["audio"]
+        self.meta = fixture["meta"]
+        self.transcript = fixture["transcript"]
+        self.summary = fixture["summary"]
+        self.status_file = self.root / "status.json"
+        self.env = patch.dict(os.environ, {"TRANSCRIBER_CONFIG": ""}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def write_config(self, retention="trash_after_days: 10", extra=""):
+        config_path = self.root / "config.yaml"
+        config_path.write_text(f"""
+sources:
+  - path: {self.recordings}
+    {retention}
+transcripts_dir: {self.notes}
+vault_dir: {self.notes.parent}
+timezone: UTC
+status_file: {self.status_file}
+{extra}
+""")
+        return config_path
+
+    def main(self, config_path, *args):
+        with patch.object(cleanup, "recycle_recording") as recycle, \
+             patch.object(cleanup, "probe_metadata", return_value=self.meta), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cleanup.main(["--config", str(config_path), *args])
+            data = status.read() if self.status_file.exists() else None
+        return recycle, data
+
+    def test_configured_retention_drives_recycling_and_report(self):
+        recycle, data = self.main(self.write_config())
+        recycle.assert_called_once()
+        cutoff = recycle.call_args.args[3]
+        expected = datetime.now(timezone.utc) - timedelta(days=10)
+        self.assertLess(abs((cutoff - expected).total_seconds()), 60)
+        decision = data["cleanup"]["decisions"][0]
+        self.assertEqual(decision["action"], "recycled")
+        self.assertEqual(decision["retention_days"], 10.0)
+        self.assertEqual(decision["source"], str(self.recordings))
+
+    def test_disabled_source_via_yaml_false_and_off_never_recycles(self):
+        for retention in ("trash_after_days: false", "trash_after_days: 'off'"):
+            with self.subTest(retention=retention):
+                recycle, data = self.main(self.write_config(retention=retention))
+                recycle.assert_not_called()
+                self.assertEqual(data["cleanup"]["kept"], 1)
+                self.assertEqual(data["cleanup"]["decisions"][0]["reason_code"],
+                                 "retention_disabled")
+
+    def test_dry_run_never_writes_status_or_recycles(self):
+        before = {p: p.read_bytes() for p in (self.audio, self.transcript, self.summary)}
+        recycle, _ = self.main(self.write_config(), "--dry-run")
+        recycle.assert_not_called()
+        self.assertFalse(self.status_file.exists())
+        for path, content in before.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_global_cleanup_off_is_respected_by_direct_runs(self):
+        with patch.object(cleanup, "recycle_recording") as recycle, \
+             patch.object(cleanup, "probe_metadata") as probed, \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cleanup.main(["--config", str(
+                self.write_config(extra="run:\n  cleanup: false"))]), 0)
+        recycle.assert_not_called()
+        probed.assert_not_called()
+        self.assertIn("disabled by configuration", out.getvalue())
+        self.assertFalse(self.status_file.exists())
+        self.assertTrue(self.audio.exists())
+
+    def test_unknown_or_invalid_config_fails_with_no_actions(self):
+        unknown = self.root / "unknown.yaml"
+        unknown.write_text(f"""
+sources:
+  - path: {self.recordings}
+    trash_after_days: 10
+transcripts_dir: {self.notes}
+timezone: UTC
+status_file: {self.status_file}
+bogus_key: 1
+""")
+        invalid = self.root / "invalid.yaml"
+        invalid.write_text(f"""
+sources:
+  - path: {self.recordings}
+    trash_after_days: true
+transcripts_dir: {self.notes}
+timezone: UTC
+status_file: {self.status_file}
+""")
+        for bad in (unknown, invalid):
+            with self.subTest(config=bad.name):
+                with patch.object(cleanup, "recycle_recording") as recycle, \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        cleanup.main(["--config", str(bad)])
+                recycle.assert_not_called()
+                self.assertFalse(self.status_file.exists())
+                self.assertTrue(self.audio.exists())
+
+    def test_legacy_source_env_override_inherits_matched_configured_policy(self):
+        with patch.object(cleanup, "recycle_recording") as recycle, \
+             patch.object(cleanup, "probe_metadata", return_value=self.meta), \
+             patch.dict(os.environ, {"TRANSCRIBER_SOURCE": str(self.recordings)}, clear=True), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cleanup.main(["--config", str(self.write_config())]), 0)
+            # The legacy entry matches the configured source, so it keeps the
+            # configured 10-day retention instead of falling back to 7 days.
+            recycle.assert_called_once()
+            decision = status.read()["cleanup"]["decisions"][0]
+        self.assertEqual(decision["retention_days"], 10.0)

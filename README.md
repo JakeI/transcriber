@@ -15,8 +15,8 @@ A small pipeline that turns audio recordings into Obsidian notes:
 - **`cleanup.py`** — recycles verified old recordings to the Windows
   Recycle Bin once transcript and summaries fully match them (see
   [Recording cleanup](#recording-cleanup)).
-- **`run.sh` / `run.py`** — the single entry point and CLI runner. It sets
-  all configuration once and launches the three steps as independent
+- **`run.sh` / `run.py`** — the single entry point and CLI runner. It loads
+  user configuration and launches the three steps as independent
   processes, running them in parallel where they are independent
   (see [Parallel steps](#parallel-steps)).
   `run.sh` is the only command you normally need.
@@ -40,6 +40,11 @@ Install dependencies:
 uv sync
 ```
 
+Copy `config.example.yaml` to the user-config directory described under
+[Configuration](#configuration), and set the recording folders, vault,
+transcripts folder and summary model. Personal paths are not built into
+the launcher.
+
 First-run downloads (cached afterwards):
 
 - the selected Whisper model into `~/.cache/huggingface` (local engine),
@@ -48,12 +53,15 @@ First-run downloads (cached afterwards):
 
 ### KIT API key (only needed for `--engine kit`)
 
-The KIT KI-Toolbox transcription key lives in
-`~/.config/transcriber/kit-api-key` (single line, `chmod 600`). It is
+The KIT KI-Toolbox transcription key lives in a separate file (single
+line, `chmod 600`), by default `kit-api-key` in the transcriber user-config
+directory (`~/.config/transcriber/kit-api-key` on Linux). It is
 never stored in the repo, logs or command lines, and is redacted from
 error messages. If the API answers `401 ... token is invalid`, regenerate
 the key in KI-Toolbox (*Profile → API Keys*) and update the file — no
-other configuration is needed.
+other configuration is needed. `kit.api_key_file` configures the path;
+relative paths resolve against the logical config directory, not a
+symlink target. Do not put the key itself in YAML.
 
 ## Usage
 
@@ -159,8 +167,55 @@ All three steps are **stateless**: every run inspects the file system only.
 
 ## Configuration
 
-All configuration lives in `run.sh` (each value can be overridden by
-pre-setting the variable before calling `run.sh`):
+All entry points read **`config.yaml` in the platform's user-config
+directory**:
+
+- Linux/WSL: `$XDG_CONFIG_HOME/transcriber/config.yaml`, falling back to
+  `~/.config/transcriber/config.yaml`;
+- macOS: `~/Library/Application Support/transcriber/config.yaml`;
+- Windows: `%APPDATA%\transcriber\config.yaml`.
+
+Use `--config PATH` or `TRANSCRIBER_CONFIG` to select another file. The
+default file is optional for existing environment-only installations;
+an explicitly selected missing file, malformed YAML, duplicate/unknown
+keys, or invalid values fail before processing. Configuration is never
+searched in the current project directory.
+
+Precedence is **CLI flags > environment variables > YAML > generic
+defaults**. See [`config.example.yaml`](config.example.yaml) for the
+complete layout. In this installation, `~/conf/transcriber/config.yaml`
+is linked by `~/conf/install.sh` to the user-config directory. `run.sh`
+only bootstraps `PATH` and `uv`.
+
+```yaml
+sources:
+  - path: /path/to/recordings
+    trash_after_days: 7
+  - path: /another/recording/folder
+    trash_after_days: false  # off or "off" also disables recycling here
+vault_dir: /path/to/vault
+transcripts_dir: /path/to/vault/transcriptions
+timezone: Europe/Berlin
+kit:
+  api_key_file: kit-api-key
+summary:
+  model: provider/model
+  timeout_seconds: 900
+  max_repair_attempts: 2
+monitor:
+  port: 8765
+```
+
+Recording sources are a YAML list, not a colon-separated string. Scanning
+remains nonrecursive. `trash_after_days` accepts positive finite numbers
+(including fractions), `false`, or `off`; omitted retention preserves the
+seven-day default. Disabled sources are still transcribed, but never
+recycled. New locations selected through the legacy environment variable
+use the seven-day default; matching configured locations keep their policy.
+For duplicate locations, disabled recycling wins; otherwise the longest
+retention wins. All other cleanup safeguards remain mandatory.
+
+Existing environment overrides remain supported:
 
 | Variable               | Purpose                                                        |
 | ---------------------- | -------------------------------------------------------------- |
@@ -168,22 +223,46 @@ pre-setting the variable before calling `run.sh`):
 | `TRANSCRIPTS_DIR`      | folder for transcript/summary notes (used by both apps)        |
 | `VAULT_DIR`            | Obsidian vault, source of page names for AI linking            |
 | `TRANSCRIBER_MODEL`    | whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
-| `TRANSCRIBER_TZ`       | IANA time zone for timestamps (default `Europe/Berlin`)        |
+| `TRANSCRIBER_TZ`       | IANA time zone for timestamps (generic default `UTC`)          |
 | `TRANSCRIBER_LANGUAGE` | optional forced language code (empty = auto-detect)            |
 | `TRANSCRIBER_ENGINE`   | transcription engine: `local` (default) or `kit`               |
 | `TRANSCRIBER_DIARIZATION` | `0` skips speaker diarization (default on)                  |
-| `SUMMARY_MODEL`        | opencode model for summaries (default `kit/alias.medium-local`) |
+| `SUMMARY_MODEL`        | OpenCode model for summaries (required; personal config uses `kit/alias.medium-local`) |
 | `SUMMARY_TIMEOUT`      | per-summary OpenCode timeout in seconds (default `900`)        |
-| `SUMMARY_AGENT`        | opencode agent id (default `transcriber-summary`; `0` = plain one-shot call without vault access) |
+| `SUMMARY_MAX_REPAIR_ATTEMPTS` | syntax-correction turns after the initial answer (default `2`) |
+| `SUMMARY_AGENT`        | OpenCode agent id (default `transcriber-summary`; `0` = default-agent session in an isolated workdir, not the vault) |
 | `SUMMARY_ZOTERO`       | `0` stops advertising the Zotero MCP tools to the agent        |
 | `TRANSCRIBER_STATUS_FILE` | monitoring status JSON path (default `/tmp/transcrber-status.json`) |
-| `OPENCODE_BIN`         | OpenCode executable (default `$HOME/.opencode/bin/opencode`)   |
+| `OPENCODE_BIN`         | OpenCode executable (generic default `opencode` on `PATH`)     |
 | `OPENCODE_WORKDIR`     | OpenCode scratch directory, outside the vault (default `/tmp/opencode`) |
+| `KIT_VOICE_API_KEY_FILE` | override the separate API-key file path |
+| `KIT_TRANSCRIBE_BASE_URL`, `KIT_TRANSCRIBE_MODEL`, `KIT_TRANSCRIBE_TIMEOUT` | KIT endpoint, model and request timeout |
+| `TRANSCRIBER_MONITOR_PORT`, `TRANSCRIBER_MONITOR_ENABLED` | monitoring port and automatic website (`0` disables) |
+| `TRANSCRIBER_CLEANUP_ENABLED`, `TRANSCRIBER_NICE`, `TRANSCRIBER_LOG_FILE` | automatic cleanup, priority and optional log |
+| `TRANSCRIBER_TIMESTAMPS` | `1` includes transcript timestamps |
 
 Note: `run.sh` also adds `~/.opencode/bin` and `~/.local/bin` to `PATH`
 itself, so it works even from non-login shells such as
 `wsl -d Ubuntu -- /mnt/d/val/note/transcriber/run.sh` launched from cmd.exe,
 Task Scheduler, cron or the Obsidian Shell Commands plugin.
+
+## Empty recordings
+
+Before hashing, model loading, diarization or API uploads, a streaming
+decoded-sample check rejects zero-byte files, recordings without decoded
+samples, and digital silence (every sample is zero). Compressed audio is
+decoded; encoded file bytes are not a reliable silence test. All channels
+are checked before downmixing, and any nonzero sample—including very quiet
+audio—keeps the recording eligible. The check stops at the first nonzero
+sample and does not load the whole recording into memory.
+
+Errors state the actual reason, for example `Empty recording: ...;
+transcription skipped; no note was written`. The recording remains in
+place and existing error/exit-code behavior is preserved. Corrupt or
+unsupported inputs are not mislabelled as silence; normal decoding can
+report their failure. Nonzero audio for which ASR returns no text retains
+the separate `No transcript text was produced` error. No empty-note
+markers or persistent silence cache are created.
 
 ## Transcription engines
 
@@ -332,9 +411,34 @@ It is read-only: the Python caller, not the agent, writes new summary notes.
 Both `run.py` and a direct `summarizer.py` invocation create the default agent
 configuration when missing at `<vault>/.opencode/agents/transcriber-summary.md`;
 existing customizations are never overwritten. The policy permits
-read/glob/grep, webfetch, websearch and `zotero_*` MCP tools; shell commands,
+read/glob/grep, webfetch, websearch, `zotero_*` MCP tools, and the
+`transcriber_validate_summary` syntax checker; shell commands,
 questions, subagents and all file modifications are denied at the session
 level, including with an older customized agent.
+
+### Summary syntax checks and correction
+
+The caller installs a small OpenCode V2 plugin, create-only, under
+`<vault>/.opencode/plugins/transcriber-summary-validation/`. OpenCode
+provides its plugin SDK; no general shell permission is granted to the
+agent. The tool takes the complete draft as text and passes it on stdin
+to the same Python validator used before saving. It reads no notes,
+writes no files, accepts no model-selected commands or filenames, and
+makes no network requests.
+
+Diagnostics identify the meeting, line, error and repair hint—for example,
+an analysis preamble must be replaced with a descriptive `# Title` and
+actual summary content. Split summaries need valid START/END metadata.
+Syntax checks do not establish factual correctness. Existing date/tag
+normalization and language fallback remain in place.
+
+If the final answer is still invalid, the caller sends those diagnostics
+back to the **same session**, retaining its transcript and researched
+context. `summary.max_repair_attempts` defaults to two correction turns
+(`0` disables correction). The configured timeout is shared by initial
+generation and all corrections, not restarted for each attempt. Exhausted
+repairs still fail clearly and write no summary; the caller never invents
+a title to make an unusable response pass.
 
 The agent text additionally defines four policies:
 
@@ -459,15 +563,16 @@ edit it freely.
 
 ## Recording cleanup
 
-Cleanup runs automatically as the **third step** after transcribe and
-summarize. `--step cleanup` runs it alone, `--no-cleanup` disables it for a
+Cleanup starts alongside transcription; summarization follows transcription.
+`--step cleanup` runs cleanup alone, `--no-cleanup` disables it for a
 run, and `--dry-run` previews every decision without moving anything.
 
 A recording is moved to the Windows Recycle Bin — never permanently deleted —
 only if **all** of the following hold:
 
-- the file's modification time **and** its recording end time are both older
-  than 7 days;
+- recycling is enabled for the source, and the file's modification time
+  **and** its recording end time are both older than that source's
+  `trash_after_days` setting (seven days in the current personal config);
 - a nonempty transcript note exists whose `source` is the recording filename
   and whose filename/`recorded`/`start_time`/`end_time`/`duration` fields all
   match the recording's actual metadata (embedded `creation_time` or StreamTap
@@ -495,8 +600,8 @@ Recordings that change during transcription or hashing are never given a note.
 The recycle is performed by `recycle_windows.ps1` via Windows PowerShell
 `IFileOperation` with recycle-only flags:
 
-- the script **independently re-verifies** path, size, age and SHA-256 inside
-  Windows immediately before deleting;
+- the script **independently re-verifies** path, size, the same per-source
+  age cutoff, and SHA-256 inside Windows immediately before recycling;
 - it refuses permanent-delete operations, symlinks/junctions, non-fixed
   drives and anything outside a local Windows drive (`/mnt/x/...` paths only);
 - all data is passed as JSON on stdin, never interpolated into PowerShell;
@@ -528,8 +633,8 @@ recycles verified old recordings — the recordings themselves, never notes):
   nothing else is touched).
 - Summaries are created using exclusive file creation: even a note that
   appears during generation cannot be overwritten by a concurrent run.
-- The agent config and `Summaries.base` are created only when missing and
-  then left alone.
+- The agent config, syntax-checker plugin files and `Summaries.base` are
+  created only when missing and then left alone.
 
 Manual edits to any note are therefore safe between runs.
 
@@ -722,7 +827,11 @@ Practical options for this workflow, roughly from least to most intrusive:
 
 | File             | Purpose                                              |
 | ---------------- | ---------------------------------------------------- |
-| `run.sh`         | single entry point; all configuration lives here     |
+| `run.sh`         | single entry point; bootstraps PATH and uv          |
+| `config.py`      | validated user-config YAML and legacy env overrides |
+| `audio_check.py` | streaming empty/digital-silence preflight            |
+| `summary_validation.py` | shared summary syntax checks and stdin CLI    |
+| `summary_checker.py`, `summary_plugin/` | read-only OpenCode checker tool |
 | `run.py`         | CLI, step selection, streaming output, optional log file |
 | `diagnostics.py` | shared logging and credential redaction              |
 | `transcriber.py` | recordings → transcript notes (local Whisper or KIT API) |

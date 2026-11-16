@@ -1,0 +1,85 @@
+# Example configuration for the transcriber pipeline.
+#
+# Copy this file to one of the discovered locations and edit it:
+#
+#   - Linux/WSL:  ~/.config/transcriber/config.yaml
+#                 (or $XDG_CONFIG_HOME/transcriber/config.yaml)
+#   - macOS:      ~/Library/Application Support/transcriber/config.yaml
+#   - Windows:    %APPDATA%\transcriber\config.yaml
+#
+# Or point the --config argument / the TRANSCRIBER_CONFIG environment
+# variable at any path.
+#
+# Never put secrets in this file.  kit.api_key_file is the PATH of a file
+# containing the API key, never the key itself.  Relative paths expand ~ and
+# $VAR and resolve against the directory of this config file.
+
+# ---------------------------------------------------------------------------
+# Recording sources and retention (safety-relevant)
+# ---------------------------------------------------------------------------
+# trash_after_days is a positive number of days, or false/'off' to disable
+# recycling for that source.  true is invalid.  A source that omits
+# trash_after_days uses the built-in default of 7 days.
+#
+# sources:
+#   - path: /path/to/recordings
+#     trash_after_days: 7
+#   - path: ~/recordings/other
+#     trash_after_days: false          # never recycle this folder
+#   - path: $XDG_MUSIC_DIR/recordings  # $VAR and ~ are expanded
+
+# ---------------------------------------------------------------------------
+# Locations (defaults below are unset; the pipeline requires them)
+# ---------------------------------------------------------------------------
+# vault_dir: /path/to/vault
+# transcripts_dir: /path/to/vault/transcriptions
+# timezone: UTC                     # IANA time zone, e.g. Europe/Berlin
+# status_file: /tmp/transcriber-status.json
+
+# ---------------------------------------------------------------------------
+# Transcription
+# ---------------------------------------------------------------------------
+# transcribe:
+#   model: small        # faster-whisper model size
+#   engine: local       # 'local' (faster-whisper) or 'kit' (KI-Toolbox API)
+#   language: ""        # empty = automatic language detection
+#   diarization: true
+#   timestamps: false
+
+# ---------------------------------------------------------------------------
+# KIT KI-Toolbox transcription API (engine: kit)
+# ---------------------------------------------------------------------------
+# kit:
+#   api_key_file: kit-api-key        # relative to this config file's directory
+#   base_url: https://ki-toolbox.scc.kit.edu/api/v1
+#   model: whisper-1
+#   timeout_seconds: 120
+
+# ---------------------------------------------------------------------------
+# AI summaries via OpenCode
+# ---------------------------------------------------------------------------
+# summary:
+#   model: provider/model-id         # e.g. kit/alias.medium-local; false to unset
+#   agent: transcriber-summary       # or false/0 to summarize without an agent
+#   timeout_seconds: 900
+#   zotero: true
+#   max_repair_attempts: 2
+
+# opencode:
+#   bin: opencode
+#   workdir: /tmp/opencode           # must stay outside the vault
+
+# ---------------------------------------------------------------------------
+# Status website (loopback only; there is deliberately no host/bind setting)
+# ---------------------------------------------------------------------------
+# monitor:
+#   enabled: true
+#   port: 8765
+
+# ---------------------------------------------------------------------------
+# Run behaviour
+# ---------------------------------------------------------------------------
+# run:
+#   cleanup: true
+#   nice: 10
+#   log_file: /tmp/transcriber.log

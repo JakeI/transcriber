@@ -255,7 +255,8 @@ class AgentTextGuardsTest(unittest.TestCase):
         self.assertIn('action: "*"', frontmatter)
         self.assertIn('resource: "*"', frontmatter)
         self.assertIn("effect: deny", frontmatter)
-        allowed = {"read", "glob", "grep", "webfetch", "websearch", "zotero_*"}
+        allowed = {"read", "glob", "grep", "webfetch", "websearch", "zotero_*",
+                   "transcriber_validate_summary"}
         lines = [line.strip() for line in frontmatter.splitlines()]
         for i, line in enumerate(lines):
             if line.startswith("- action:") or line.startswith("- \"action\""):

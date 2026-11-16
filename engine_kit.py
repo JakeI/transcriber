@@ -1,9 +1,9 @@
 """KIT KI-Toolbox (Open WebUI) hosted speech transcription engine.
 
 Talks to the OpenAI-compatible-style audio transcription endpoint hosted by
-the KIT KI-Toolbox (https://ki-toolbox.scc.kit.edu). Only the Python standard
-library is used, so this module is importable without any third-party
-dependency and without any network access.
+the KIT KI-Toolbox (https://ki-toolbox.scc.kit.edu). The HTTP client uses
+the Python standard library; configuration uses the project's YAML loader.
+Importing this module performs no network access and reads no API key.
 
 Public API:
     transcribe_kit(audio_path, model=None, language=None, base_url=None,
@@ -20,7 +20,8 @@ Return shape:
 The API key is resolved in this order:
     1. explicit ``api_key`` argument
     2. environment variable ``KIT_VOICE_API_KEY``
-    3. the key file ``~/.config/transcriber/kit-api-key`` (single line)
+    3. the configured key file (default ``kit-api-key`` in the platform's
+       transcriber configuration directory; single line)
 
 The key is never logged, never placed in URLs, and is redacted from any
 error message that may embed parts of a server response.
@@ -29,6 +30,7 @@ error message that may embed parts of a server response.
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -36,13 +38,16 @@ import uuid
 import wave
 from pathlib import Path
 
+from config import default_config_path
+
 __all__ = ["transcribe_kit", "DEFAULT_BASE_URL", "DEFAULT_MODEL"]
 
 DEFAULT_BASE_URL = "https://ki-toolbox.scc.kit.edu/api/v1"
 DEFAULT_MODEL = "whisper-1"
 DEFAULT_TIMEOUT = 120.0
 
-KEY_FILE = Path.home() / ".config" / "transcriber" / "kit-api-key"
+KEY_FILE = default_config_path().parent / "kit-api-key"
+KEY_FILE_ENV_VAR = "KIT_VOICE_API_KEY_FILE"
 KEY_ENV_VAR = "KIT_VOICE_API_KEY"
 BASE_URL_ENV_VAR = "KIT_TRANSCRIBE_BASE_URL"
 MODEL_ENV_VAR = "KIT_TRANSCRIBE_MODEL"
@@ -77,8 +82,12 @@ def _resolve_api_key(api_key=None):
     env_key = os.environ.get(KEY_ENV_VAR)
     if env_key and env_key.strip():
         return env_key.strip()
+    key_file = Path(os.environ.get(KEY_FILE_ENV_VAR) or KEY_FILE).expanduser()
+    if not key_file.is_absolute():
+        config_file = Path(os.environ.get("TRANSCRIBER_CONFIG") or default_config_path())
+        key_file = config_file.parent / key_file
     try:
-        raw = Path(KEY_FILE).read_text(encoding="utf-8", errors="replace")
+        raw = key_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
         raw = ""
     file_key = raw.strip().splitlines()[0].strip() if raw.strip() else ""
@@ -87,7 +96,7 @@ def _resolve_api_key(api_key=None):
     raise RuntimeError(
         "No KIT KI-Toolbox API key found. Pass api_key=..., set the "
         f"{KEY_ENV_VAR} environment variable, or put the key (single line) "
-        f"into {KEY_FILE}."
+        f"into {key_file}."
     )
 
 
@@ -391,7 +400,13 @@ def transcribe_kit(
     resolved_key = _resolve_api_key(api_key)
     url = _resolve_base_url(base_url) + "/audio/transcriptions"
     resolved_model = _resolve_model(model)
-    effective_timeout = float(timeout) if timeout is not None else DEFAULT_TIMEOUT
+    try:
+        effective_timeout = float(timeout if timeout is not None else
+                                  os.environ.get("KIT_TRANSCRIBE_TIMEOUT", DEFAULT_TIMEOUT))
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise RuntimeError("KIT transcription timeout must be positive and finite") from None
 
     try:
         content = audio_path.read_bytes()
