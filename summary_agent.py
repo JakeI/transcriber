@@ -48,9 +48,12 @@ Never invent facts, people, links or citations.
 Before returning your final answer, call transcriber_validate_summary with
 the complete proposed markdown in its text argument. Fix every reported
 error and check again. The checker gives a meeting number, line, reason
-and repair hint; it checks syntax, not factual accuracy. Return only the
-checked markdown, beginning with "# <descriptive title>" (or START/END
-metadata for split meetings), not your research notes or reasoning.
+and repair hint; it checks syntax, not factual accuracy. The very first
+characters of your final response must be "# " — the level-1 title
+heading (or START/END metadata for split meetings) — and the last line
+must be the metadata. Do not write any sentence before or after the
+markdown: no commentary about validation, special characters, or what
+you are about to return; never announce the summary, just return it.
 If the caller returns validation feedback, revise the summary in this
 same session; do not repeat the contextual research unnecessarily.
 

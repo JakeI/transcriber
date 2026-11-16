@@ -36,7 +36,36 @@ if os.environ.get("FAKE_REPAIR"):
     turns.append({"argv": sys.argv[1:], "prompt": prompt})
     trace.write_text(json.dumps(turns))
     time.sleep(float(os.environ.get("FAKE_TURN_DELAY", "0")))
-    if len(turns) == 1 or os.environ["FAKE_REPAIR"] == "always":
+    mode = os.environ["FAKE_REPAIR"]
+    if mode == "chatter":
+        print("Validation passes now. The issue was the special characters in"
+              " the title. Let me return the full heading line no preamble"
+              " corrected summary document .")
+        print()
+        print("# Buried fixture summary")
+        print()
+        print("A useful summary.")
+        print()
+        print("LANGUAGE: en")
+    elif mode == "wrapped":
+        print("# Wrapped fixture summary")
+        print()
+        print("A useful summary.")
+        print()
+        print("LANGUAGE: en")
+        print("That is the complete corrected summary document.")
+    elif mode == "skeleton":
+        print("Here is my analysis. The special characters are fine now.")
+        print()
+        print("# Skeleton title")
+        print()
+        print("## Sections")
+        print()
+        print("---")
+        print()
+        print("## AI Comment")
+        print("LANGUAGE: en")
+    elif len(turns) == 1 or mode == "always":
         print("Now I have strong context. Let me confirm who is present.")
     else:
         assert "title" in prompt.lower() and "hint" in prompt
@@ -166,6 +195,39 @@ class AgenticTest(unittest.TestCase):
         result = self.run_cli()
         self.assertEqual(result.returncode, 1)
         self.assertIn("timed out after 0.6s", result.stdout)
+        self.assertEqual(list(self.notes.glob("Summary*.md")), [])
+
+    def test_commentary_around_the_summary_is_salvaged(self) -> None:
+        self.transcript()
+        self.env["FAKE_REPAIR"] = "chatter"
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        import json
+        turns = json.loads(Path(str(self.args_file) + "-turns").read_text())
+        self.assertEqual(len(turns), 1)  # no wasted repair turn
+        summary = next(self.notes.glob("Summary*.md")).read_text()
+        self.assertIn("Buried fixture summary", summary)
+        self.assertNotIn("Validation passes now", summary)
+        self.assertNotIn("Let me return", summary)
+
+    def test_remarks_after_the_metadata_are_salvaged(self) -> None:
+        self.transcript()
+        self.env["FAKE_REPAIR"] = "wrapped"
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = next(self.notes.glob("Summary*.md")).read_text()
+        self.assertIn("Wrapped fixture summary", summary)
+        self.assertNotIn("That is the complete", summary)
+
+    def test_buried_heading_only_skeleton_still_fails(self) -> None:
+        self.transcript()
+        self.env.update(FAKE_REPAIR="skeleton", SUMMARY_MAX_REPAIR_ATTEMPTS="2")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        import json
+        turns = json.loads(Path(str(self.args_file) + "-turns").read_text())
+        self.assertEqual(len(turns), 3)
+        self.assertIn("No note was written", result.stdout)
         self.assertEqual(list(self.notes.glob("Summary*.md")), [])
 
     def test_single_summary_carries_times_and_version(self) -> None:

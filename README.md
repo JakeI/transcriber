@@ -432,6 +432,13 @@ actual summary content. Split summaries need valid START/END metadata.
 Syntax checks do not establish factual correctness. Existing date/tag
 normalization and language fallback remain in place.
 
+If a response mixes the markdown with the agent's own commentary ("the
+validation passes now, let me return the summary…"), the caller recovers
+the agent's own text starting at its first `# ` heading — dropping
+trailing remarks after the final metadata line too — but only when the
+recovered text passes the same syntax check. Nothing is invented or
+rewritten; a response without any `# ` heading line still fails.
+
 If the final answer is still invalid, the caller sends those diagnostics
 back to the **same session**, retaining its transcript and researched
 context. `summary.max_repair_attempts` defaults to two correction turns

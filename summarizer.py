@@ -522,6 +522,33 @@ def tool_error_output(stdout: str, stderr: str) -> str:
     return "\n".join(parts) or "No output from OpenCode"
 
 
+def salvage_summary(output: str) -> str | None:
+    """Recover the summary markdown the agent buried in its own commentary.
+
+    Weak models sometimes answer with sentences about their validation
+    before or after the actual markdown.  Only text the agent itself wrote
+    is considered: everything from its first column-1 '# ' heading, or that
+    text cut after its final LANGUAGE line when closing remarks trail the
+    metadata.  A recovered fragment must pass the full syntax check, so
+    nothing is invented, rewritten or reformatted; a response without any
+    '# ' heading line cannot be salvaged and keeps failing normally.
+    """
+    match = re.search(r"^#\s+\S", output, re.MULTILINE)
+    if match is None:
+        return None
+    candidate = output[match.start():].strip()
+    candidates = [candidate]
+    language = None
+    for language in re.finditer(r"^LANGUAGE:\s*\S.*$", candidate, re.MULTILINE):
+        pass  # keep the last occurrence
+    if language is not None and language.end() < len(candidate):
+        candidates.append(candidate[:language.end()].strip())
+    for candidate in candidates:
+        if check_summary(candidate)["valid"]:
+            return candidate
+    return None
+
+
 def parse_opencode_events(raw: str) -> str:
     """Extract assistant text, not tool output; publish only counters/tool names."""
     texts = []
@@ -646,6 +673,16 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
             raise RuntimeError(f"OpenCode timed out after {timeout:g}s. No note was written.")
         output = _opencode_turn(command, prompt, cwd, remaining, timeout)
         report = check_summary(output)
+        if not report["valid"]:
+            recovered = salvage_summary(output)
+            if recovered is not None:
+                LOG.warning("Agent response mixed commentary with the summary; "
+                            "keeping %s characters of the agent's own markdown",
+                            len(recovered))
+                status.item_progress("summarize", "recovered summary from agent response",
+                                     progress=.08)
+                output = recovered
+                report = check_summary(output)
         if report["valid"]:
             return output
         reasons = "; ".join(
@@ -665,7 +702,11 @@ def call_opencode(prompt: str, model: str, *, agent: str | None = None,
             "Use the transcript and verified context already in this session. "
             "Correct every error below, call transcriber_validate_summary on the "
             "revised complete draft, and return ONLY the full corrected summary "
-            "markdown (no preamble, analysis or closing remarks). Do not invent "
+            "markdown (no preamble, analysis or closing remarks). The very first "
+            "characters of your response must be '# ' — the level-1 title "
+            "heading — and the last line must be the metadata. Write no "
+            "sentence before or after the markdown, not even about validation, "
+            "special characters or what you are about to do. Do not invent "
             "content or a generic title to hide a failure. If there is no useful "
             "summary, state that rather than fabricating one.\n"
             + json.dumps(report, ensure_ascii=False))
