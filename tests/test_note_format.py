@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import transcriber
 from pathlib import Path
@@ -64,12 +66,12 @@ class VersionTest(unittest.TestCase):
 
 
 class TimestampsTest(unittest.TestCase):
-    def test_creation_time_is_end_and_start_is_computed(self) -> None:
-        # creation_time 10:07Z, duration 1:36:17 -> start 08:30:43Z.
+    def test_creation_time_is_start_and_end_is_computed(self) -> None:
+        # creation_time 08:30:43Z, duration 1:36:17 -> end 10:07:00Z.
         data = {
             "format": {
                 "duration": "5777.0",
-                "tags": {"creation_time": "2026-11-05T10:07:00Z"},
+                "tags": {"creation_time": "2026-11-05T08:30:43Z"},
             },
             "streams": [],
         }
@@ -79,11 +81,40 @@ class TimestampsTest(unittest.TestCase):
         tz = dt.timezone.utc
         with patch.object(transcriber.subprocess, "run", fake):
             meta = transcriber.probe_metadata(Path("x.m4a"), tz)
-        self.assertEqual(meta.ended_at, dt.datetime(2026, 11, 5, 10, 7, tzinfo=tz))
         self.assertEqual(meta.started_at,
                          dt.datetime(2026, 11, 5, 8, 30, 43, tzinfo=tz))
+        self.assertEqual(meta.ended_at, dt.datetime(2026, 11, 5, 10, 7, tzinfo=tz))
 
-    def test_without_duration_end_is_used_as_start(self) -> None:
+    def test_stream_tap_style_end_stamp_is_not_mistaken_for_a_start(self) -> None:
+        # Real regression: Sound Recorder m4a files whose mtime equals
+        # creation_time plus duration must keep creation_time as the start,
+        # not treat it as the end (which shifted notes by the duration).
+        data = {
+            "format": {
+                "duration": "6689.771875",
+                "tags": {"creation_time": "2026-11-16T12:08:33.000000Z"},
+            },
+            "streams": [],
+        }
+        fake, _ = run_mocker([
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(data), stderr=""),
+        ])
+        tz = ZoneInfo("Europe/Berlin")
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as temp:
+            path = Path(temp) / "Aufzeichnung (10).m4a"
+            path.write_bytes(b"synthetic")
+            # mtime = 15:00:04 local = 14:00:04Z = creation + duration + lag.
+            stamp = dt.datetime(2026, 11, 16, 14, 0, 4,
+                                tzinfo=dt.timezone.utc).timestamp()
+            os.utime(path, (stamp, stamp))
+            with patch.object(transcriber.subprocess, "run", fake):
+                meta = transcriber.probe_metadata(path, tz)
+        self.assertEqual(meta.started_at,
+                         dt.datetime(2026, 11, 16, 13, 8, 33, tzinfo=tz))
+        self.assertAlmostEqual(meta.ended_at.timestamp(),
+                               stamp - 1.2, delta=2.0)
+
+    def test_without_duration_start_is_used_as_end(self) -> None:
         data = {
             "format": {"tags": {"creation_time": "2026-11-05T10:07:00Z"}},
             "streams": [],

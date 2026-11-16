@@ -20,7 +20,8 @@ Configuration comes from the user-config YAML; legacy environment overrides:
 - TRANSCRIBER_DIARIZATION  set to 0 to skip speaker diarization (default on)
 
 Timestamps: the embedded media `creation_time` is the moment the recording
-ENDED, so the recording start is computed as end minus duration.  Titles and
+STARTED (verified against recordings whose mtime equals creation_time plus
+the media duration); the recording end is start plus duration.  Titles and
 readable times use the 24-hour `HH:MM` form; file names cannot contain ':'
 and therefore use compact `HHMM` / `HHMMSS` numbers instead.
 
@@ -168,8 +169,10 @@ def version(project: Path | None = None) -> str:
 class Meta:
     duration: float | None
     # Both timezone-aware, converted to the target time zone.  Note:
-    # creation_time marks when the recording ENDED; started_at is computed
-    # as ended_at minus duration when a duration is available.
+    # creation_time marks when the recording STARTED; ended_at is start
+    # plus duration when a duration is available.  StreamTap files carry
+    # no tag and store the session stop moment in their file name instead,
+    # and the file mtime (the file-close time) is only a last fallback.
     started_at: datetime | None
     ended_at: datetime | None
 
@@ -213,7 +216,9 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
         pass
 
     # creation_time may live in the container tags or in stream tags.
-    # Windows Sound Recorder / StreamTap store the recording END time there.
+    # It marks when the recording STARTED: for the Windows Sound Recorder
+    # recordings checked, the file mtime equals creation_time plus the
+    # media duration (plus the brief file-close lag).
     creation = fmt.get("tags", {}).get("creation_time")
     if not creation:
         for stream in data.get("streams", []):
@@ -221,12 +226,12 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
             if creation:
                 break
     if creation:
-        meta.ended_at = parse_creation_time(creation, tz)
+        meta.started_at = parse_creation_time(creation, tz)
 
     # StreamTap writes no tags, but its file names end with the moment the
     # recording session was stopped (the mtime is always slightly later and
     # therefore less exact): StreamTap_YYYYMMDD_HHMMSS[_partN].mp3.
-    if meta.ended_at is None:
+    if meta.started_at is None and meta.ended_at is None:
         streamtap_end = streamtap_end_time(path, tz)
         if streamtap_end is not None:
             LOG.debug("Using StreamTap file name end time for %s: %s",
@@ -234,18 +239,25 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
             meta.ended_at = streamtap_end
 
     # Fall back to the file modification time if there is no better source.
-    if meta.ended_at is None:
+    if meta.started_at is None and meta.ended_at is None:
         LOG.debug("No usable creation_time in %s; using file modification time", path.name)
         meta.ended_at = datetime.fromtimestamp(
             path.stat().st_mtime, tz=timezone.utc
         ).astimezone(tz)
 
-    # The start time is what people care about: end minus duration.
+    # Derive whichever side the duration can fill in.
     if meta.duration is not None and meta.duration > 0:
-        meta.started_at = meta.ended_at - timedelta(seconds=meta.duration)
+        if meta.started_at is not None and meta.ended_at is None:
+            meta.ended_at = meta.started_at + timedelta(seconds=meta.duration)
+        elif meta.started_at is None and meta.ended_at is not None:
+            meta.started_at = meta.ended_at - timedelta(seconds=meta.duration)
     else:
-        LOG.debug("No duration for %s; treating end time as start time", path.name)
-        meta.started_at = meta.ended_at
+        LOG.debug("No duration for %s; treating the known time as start and end",
+                  path.name)
+        if meta.started_at is None and meta.ended_at is not None:
+            meta.started_at = meta.ended_at
+        elif meta.ended_at is None and meta.started_at is not None:
+            meta.ended_at = meta.started_at
     LOG.debug("Metadata in %.1fs: duration=%s; creation_time=%s; started=%s; ended=%s",
               time.monotonic() - started, meta.duration, creation,
               meta.started_at, meta.ended_at)

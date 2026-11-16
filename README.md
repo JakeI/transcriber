@@ -334,8 +334,8 @@ known options (also listed in `diarize.QUALITY_UPGRADES`):
 For every audio file in the source folders that does not yet have a
 transcript note, the transcriber writes a note named
 `Transcript from YYYY-MM-DD HHMM + HHMMSS.md`. The embedded media
-`creation_time` is the moment the recording **ended**; the start time is
-computed as end minus duration and is what titles and frontmatter use. Readable
+`creation_time` is the moment the recording **started**; the end time is
+start plus duration and both go into titles and frontmatter. Readable
 times everywhere are 24-hour `HH:MM` (or `H:MM:SS` for durations); file names
 cannot contain `:` and use compact `HHMM`/`HHMMSS` numbers without separators
 instead. If a file has no usable metadata, the note is titled
