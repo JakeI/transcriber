@@ -1,4 +1,6 @@
-"""Explicit Windows-only recycling bridge. Never fall back to unlink or Linux trash."""
+"""Explicit Windows-only deletion bridge: verified recycling to the Recycle
+Bin, or verified permanent deletion for devices that have no Recycle Bin.
+Never fall back to unlink or Linux trash."""
 
 from __future__ import annotations
 
@@ -27,8 +29,32 @@ def recycle_recording(path: Path, expected_hash: str, size: int, cutoff) -> None
     """Recycle exactly one verified file; require explicit native confirmation."""
     if path.is_symlink():
         raise RuntimeError("Refusing to recycle a recording symlink")
-    target = windows_path(path)
-    script = windows_path(Path(__file__).with_name("recycle_windows.ps1"))
+    _run_boundary_script("recycle_windows.ps1", windows_path(path),
+                         expected_hash, size, cutoff, "recycled", "recycling")
+    if path.exists():
+        raise RuntimeError("Windows reported recycling but the recording still exists; outcome unconfirmed")
+
+
+def delete_windows_file(target: str, expected_hash: str, size: int, cutoff) -> None:
+    """Permanently delete a verified file given directly as a Windows path.
+
+    Used for recordings on the USB voice recorder: Windows never sends
+    removable-media files to the Recycle Bin (they would be destroyed
+    immediately, irreversibly), so after the full verification chain the
+    recording is deleted natively instead — with the same rigor: the
+    native script re-verifies hash, size and age immediately before
+    removing the file and confirms the deletion.
+    """
+    if not re.match(r"^[A-Za-z]:\\", target):
+        raise RuntimeError("Not a local Windows drive path; recording kept")
+    _run_boundary_script("delete_windows.ps1", target,
+                         expected_hash, size, cutoff, "deleted", "deletion")
+
+
+def _run_boundary_script(script_name: str, target: str, expected_hash: str,
+                         size: int, cutoff, confirmed_key: str, action: str) -> None:
+    """Run one Windows boundary script and require explicit confirmation."""
+    script = windows_path(Path(__file__).with_name(script_name))
     powershell = shutil.which("powershell.exe")
     if powershell is None:
         fallback = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
@@ -44,15 +70,14 @@ def recycle_recording(path: Path, expected_hash: str, size: int, cutoff) -> None
             text=True, encoding="utf-8", timeout=120,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError("Windows recycling timed out; outcome unconfirmed. Check the Windows Recycle Bin.") from None
+        raise RuntimeError(f"Windows {action} timed out; outcome unconfirmed. "
+                           "Check the recording and the Windows Recycle Bin.") from None
     if result.returncode:
-        raise RuntimeError("Windows recycling failed: " + redact(
+        raise RuntimeError(f"Windows {action} failed: " + redact(
             (result.stderr or result.stdout).strip())[-1500:])
     try:
         confirmation = json.loads(result.stdout.strip().lstrip("\ufeff"))
     except ValueError:
         confirmation = {}
-    if not isinstance(confirmation, dict) or confirmation.get("recycled") is not True:
-        raise RuntimeError("Windows did not confirm recycling; no fallback was attempted")
-    if path.exists():
-        raise RuntimeError("Windows reported recycling but the recording still exists; outcome unconfirmed")
+    if not isinstance(confirmation, dict) or confirmation.get(confirmed_key) is not True:
+        raise RuntimeError(f"Windows did not confirm the {action}; no fallback was attempted")

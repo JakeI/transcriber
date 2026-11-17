@@ -3,7 +3,8 @@
 A small pipeline that turns audio recordings into Obsidian notes:
 
 - **`transcriber.py`** — transcribes recordings made with the standard
-  Windows Sound Recorder app (and StreamTap recordings) into markdown
+  Windows Sound Recorder app, StreamTap and a USB digital voice recorder)
+  into markdown
   transcript notes in the vault. The default engine is local Whisper
   ([faster-whisper]); `--engine kit` can instead use the KIT KI-Toolbox
   hosted API. Speaker diarization ("who spoke when") runs automatically
@@ -193,6 +194,8 @@ sources:
     trash_after_days: 7
   - path: /another/recording/folder
     trash_after_days: false  # off or "off" also disables recycling here
+  - discover: voice-recorder  # USB voice recorder, found by signature
+    trash_after_days: 7
 vault_dir: /path/to/vault
 transcripts_dir: /path/to/vault/transcriptions
 timezone: Europe/Berlin
@@ -214,6 +217,44 @@ recycled. New locations selected through the legacy environment variable
 use the seven-day default; matching configured locations keep their policy.
 For duplicate locations, disabled recycling wins; otherwise the longest
 retention wins. All other cleanup safeguards remain mandatory.
+
+## USB voice recorder source
+
+A `discover: voice-recorder` source (instead of `path:`) pulls recordings
+from a USB digital voice recorder. Windows assigns drive letters
+dynamically and WSL does not automount removable drives, so the device is
+found by signature, not by letter: every removable Windows drive with a
+filesystem is checked for a `RECORD` folder containing `.wav` files (via
+Windows PowerShell). Music on the device lives outside `RECORD` and is
+never read. Plugging in the recorder is the only user action; if it is not
+connected, the source is skipped for that run.
+
+- Recordings are named `YYYYMMDDHHMMSS.WAV`; the file name is the moment
+  the recording **started**, the modification time is start plus duration
+  plus the file-close lag (used by metadata resolution below).
+- A file modified less than a minute ago may still be written by the
+  device and is fetched on a later run.
+- Only files without a covering transcript are pulled: a recording whose
+  file name and byte size are already described by a note is skipped, so
+  file-name reuse after wiping the device still gets transcribed.
+- Each pending file is copied with `robocopy` into a scratch directory
+  (`/tmp/transcriber-recorder`), transcribed from there, and the copy is
+  deleted as soon as its note is written; nothing accumulates.
+- Retention applies to the device files: cleanup verifies age, transcript
+  name/times/SHA-256 and linked summaries — computing the SHA-256 only
+  after a single verification copy passes every note-side check — and then
+  **permanently deletes** the device file (the native delete script
+  re-verifies hash, size and age on the device immediately before
+  removing it). This is irreversible by design: Windows never sends
+  removable-media files to the Recycle Bin (they would be destroyed
+  silently), so verified deletion is the only safe option; the transcript
+  and summary remain in the vault.
+- The legacy `TRANSCRIBER_SOURCE` override only speaks folders, so the
+  recorder source is inactive while that variable is set.
+
+See [`docs/wav-proposal.md`](docs/wav-proposal.md) for potential
+improvements specific to this WAV source (model size, VAD, noise
+reduction, diarization).
 
 Existing environment overrides remain supported:
 
@@ -352,6 +393,15 @@ End-time sources, in order of preference:
    is reconstructed so the parts tile the session back to back,
 3. the file modification time (approximate; other recorders).
 
+Start-time sources (when no end-time source applies), in the same order of
+preference:
+
+1. the **voice recorder file name stamp** (`YYYYMMDDHHMMSS.WAV`) — the
+   device writes no tags, and the stamp is the moment the recording
+   started; the end is start plus duration (matches the mtime up to the
+   file-close lag),
+2. derivation from the end time and duration.
+
 Note structure:
 
 ```markdown
@@ -380,7 +430,7 @@ Recorded on [[2026-10-26]] from 20:47 to 20:48 (00:00:55).
 - `source` links the note back to the recording file (this is how the
   stateless skip logic works).
 - `recorder` names the app the file came from (e.g. Windows Sound Recorder,
-  StreamTap) based on which source folder it was found in.
+  StreamTap, digital voice recorder) based on which source it was found in.
 - `recorded` keeps `YYYY-MM-DD HH:MM` (Obsidian renders it as a date); the
   separate `start_time`/`end_time` fields give just the `HH:MM` clock times.
 - `participants` is written only when diarization identified speakers.

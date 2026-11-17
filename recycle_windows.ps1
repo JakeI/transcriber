@@ -131,8 +131,14 @@ namespace TranscriberRecycle {
         static extern int SHCreateItemFromParsingName(string path, IntPtr context, ref Guid iid, out IShellItem item);
 
         public static void Verify(string path, string expected, long size, DateTime cutoff) {
-            if (!Regex.IsMatch(path, @"^[A-Za-z]:\\") || new DriveInfo(Path.GetPathRoot(path)).DriveType != DriveType.Fixed)
-                throw new IOException("Only local fixed Windows drives are eligible.");
+            // Fixed drives and removable drives (the USB voice recorder) are
+            // eligible; network shares are not.
+            if (!Regex.IsMatch(path, @"^[A-Za-z]:\\")) {
+                throw new IOException("Not a local Windows drive path.");
+            }
+            DriveInfo drive = new DriveInfo(Path.GetPathRoot(path));
+            if (drive.DriveType != DriveType.Fixed && drive.DriveType != DriveType.Removable)
+                throw new IOException("Only local fixed or removable Windows drives are eligible.");
             FileInfo file = new FileInfo(path);
             if (!file.Exists || (file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 throw new IOException("Recording is missing, a directory or a reparse point.");
@@ -167,7 +173,8 @@ namespace TranscriberRecycle {
                 // RECYCLEONDELETE | EARLYFAILURE | ADDUNDORECORD.
                 // WANTNUKEWARNING overrides blanket confirmation for destruction.
                 operation.SetOperationFlags(0x0004 | 0x0010 | 0x0400 | 0x4000 |
-                                            0x00080000 | 0x00100000 | 0x20000000);
+                                            0x00080000 | 0x00100000 | 0x20000000 |
+                                            0x40);
                 Guid iid = typeof(IShellItem).GUID;
                 Marshal.ThrowExceptionForHR(SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out item));
                 RecycleSink sink = new RecycleSink(path, expected, size, cutoff);

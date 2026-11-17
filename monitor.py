@@ -207,8 +207,9 @@ def render_view(data: dict) -> str:
                        if value != info.get("cutoff")}
             per_source = "; ".join(f"{key}: {value}" for key, value in sorted(cutoffs.items()))
             sections.append(
-                '<p>Windows Recycle Bin only · requires verified age, transcript times/name, '
-                'SHA-256 and linked summaries.</p>'
+                '<p>Windows Recycle Bin for folders, verified delete for the voice '
+                'recorder (removable media has no Recycle Bin) · requires verified '
+                'age, transcript times/name, SHA-256 and linked summaries.</p>'
                 + details([("Older than", info.get("cutoff")),
                            ("Per-source cutoffs", per_source),
                            ("Audio recycled", memory(info.get("bytes_recycled", 0)))]))

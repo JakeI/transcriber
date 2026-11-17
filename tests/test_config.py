@@ -243,7 +243,8 @@ class TestYamlValidation(ConfigTestBase):
 
     def test_source_item_requires_path(self) -> None:
         self._assert_error(
-            "sources:\n  - trash_after_days: 3\n", "missing required key 'path'"
+            "sources:\n  - trash_after_days: 3\n",
+            "exactly one of 'path' or 'discover' is required",
         )
 
     def test_source_path_must_be_a_string(self) -> None:

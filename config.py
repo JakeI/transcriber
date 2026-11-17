@@ -127,12 +127,15 @@ class ConfigError(Exception):
 class RecordingSource:
     """One recording folder to scan.
 
-    ``trash_after_days`` is the retention in days, or ``None`` when
-    recycling is disabled for this source.
+    Either a ``path`` folder or a ``discover`` entry (e.g.
+    ``voice-recorder``: a removable device found by signature at run time;
+    ``path`` is ``None`` then).  ``trash_after_days`` is the retention in
+    days, or ``None`` when recycling is disabled for this source.
     """
 
-    path: Path
+    path: Path | None
     trash_after_days: float | None
+    discover: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,7 +276,9 @@ class Config:
         legacy override set, its colon-separated entries replace the list:
         entries whose directory matches a configured source keep that
         source's retention, new entries get the default retention of 7
-        days.
+        days.  The legacy override only speaks folders; ``discover``
+        sources are therefore absent from the effective list while it is
+        set.
 
         Matching uses the canonical directory identity (``Path.resolve``),
         so ``./``/``../`` spellings and symlinked aliases of the same
@@ -546,7 +551,7 @@ def _match_retention(
     matches = [
         source
         for source in configured
-        if _resolved_identity(source.path) == identity
+        if source.path is not None and _resolved_identity(source.path) == identity
     ]
     if not matches:
         return DEFAULT_TRASH_AFTER_DAYS
@@ -790,13 +795,29 @@ def _parse_sources(
     for index, item in enumerate(raw, 1):
         item_where = f"{where}[{index}]"
         item = _require_mapping(item, item_where)
-        _check_keys(item, frozenset({"path", "trash_after_days"}), item_where)
-        if "path" not in item:
-            raise ConfigError(f"{item_where}: missing required key 'path'")
-        path = _resolve_path_value(item["path"], config_dir, env, where=f"{item_where}.path")
+        _check_keys(item, frozenset({"path", "trash_after_days", "discover"}),
+                    item_where)
+        has_path, has_discover = "path" in item, "discover" in item
+        if has_path == has_discover:
+            raise ConfigError(f"{item_where}: exactly one of 'path' or "
+                              "'discover' is required")
         retention: float | None = DEFAULT_TRASH_AFTER_DAYS
         if "trash_after_days" in item and item["trash_after_days"] is not None:
-            retention = _parse_retention(item["trash_after_days"], f"{item_where}.trash_after_days")
+            retention = _parse_retention(item["trash_after_days"],
+                                         f"{item_where}.trash_after_days")
+        if has_discover:
+            from recorder import DISCOVER_KIND
+            kind = _get_nonempty_str(item, "discover", f"{item_where}.discover",
+                                     None)
+            if kind != DISCOVER_KIND:
+                raise ConfigError(
+                    f"{item_where}: unknown discovery kind {kind!r} "
+                    f"(only {DISCOVER_KIND!r} is supported)")
+            sources.append(RecordingSource(path=None, trash_after_days=retention,
+                                           discover=kind))
+            continue
+        path = _resolve_path_value(item["path"], config_dir, env,
+                                   where=f"{item_where}.path")
         sources.append(RecordingSource(path=path, trash_after_days=retention))
     return tuple(sources)
 

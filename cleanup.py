@@ -26,10 +26,11 @@ from zoneinfo import ZoneInfo
 from config import ConfigError, RecordingSource, load_config
 from diagnostics import configure, redact
 from recording_identity import fingerprint, sha256_file
+import recorder as recorder_device
 import status
 from transcriber import (AUDIO_EXTENSIONS, Meta, format_clock, format_duration,
                          format_time_of_day, note_stem, probe_metadata, sanitize_filename)
-from windows_trash import recycle_recording
+from windows_trash import delete_windows_file, recycle_recording
 
 LOG = logging.getLogger("recordings.cleanup")
 AGE = timedelta(days=7)
@@ -57,12 +58,18 @@ def source_policies(sources: list[Path | RecordingSource]) -> dict[Path, Recordi
     appears more than once, a disabled source wins outright; otherwise the
     longest retention wins, so deduplication can never bypass a policy.
     Paths stay logical (``Path.absolute()``, never ``resolve()``): normalizing
-    symlinks must not hide the symlink veto.
+    symlinks must not hide the symlink veto.  ``discover`` sources have no
+    folder and are handled by :func:`clean_device_recordings` instead.
     """
     policies: dict[Path, RecordingSource] = {}
     for source in sources:
         if isinstance(source, RecordingSource):
-            entry = RecordingSource(Path(source.path).absolute(), source.trash_after_days)
+            if source.discover:
+                # Device recordings are verified against notes separately
+                # (clean_device_recordings); they have no folder to scan.
+                continue
+            entry = RecordingSource(Path(source.path).absolute(),
+                                    source.trash_after_days)
         else:
             entry = RecordingSource(Path(source).absolute(), DEFAULT_RETENTION_DAYS)
         current = policies.get(entry.path)
@@ -206,15 +213,22 @@ class Decision:
     source: Path | None = None
     retention_days: float | None = None
     cutoff: datetime | None = None
+    #: Display name overriding ``path.name`` (device recordings are shown
+    #: by their file name, not their pseudo Windows path).
+    label: str | None = None
 
     def keep(self, code: str, reason: str):
         self.action = "kept"
         self.code, self.reason = code, reason
         return self
 
+    @property
+    def name(self) -> str:
+        return self.label or self.path.name
+
     def report(self) -> dict:
         return {
-            "file": str(self.path), "action": self.action, "reason": self.reason,
+            "file": self.name, "action": self.action, "reason": self.reason,
             "reason_code": self.code, "bytes": self.size, "checks": self.checks,
             "sha256": self.digest,
             "source": str(self.source) if self.source else None,
@@ -286,24 +300,38 @@ def evaluate(path: Path, transcripts: dict, summaries: dict, tz: ZoneInfo,
         return decision.keep("hash_mismatch", "Recording SHA-256 differs from the transcript")
     if progress:
         progress("checking linked summaries", progress=.65)
+    decision.transcript, decision.summaries = linked_evidence(
+        candidates, summaries, vault, stat.st_size)
+    if decision.transcript is not None:
+        decision.checks["linked_summaries"] = True
+        decision.action = "eligible"
+        decision.reason = "Age, filename, times, SHA-256 and linked summaries verified"
+        decision.code = "verified"
+        return decision
+    decision.checks["linked_summaries"] = False
+    return decision.keep("no_summary", "No nonempty summary with matching source and prev link")
+
+
+def linked_evidence(candidates: list[Note], summaries: dict, vault: Path | None,
+                    size: int) -> tuple[Note | None, list[Note]]:
+    """Find a candidate transcript whose linked summaries prove a recording.
+
+    ``candidates`` are transcripts whose name/times/hash already match; a
+    transcript qualifies when its recorded size fits and it has a nonempty
+    summary linked back to it.
+    """
     for transcript in candidates:
         try:
             if ("recording_size_bytes" in transcript.meta
-                    and int(transcript.meta["recording_size_bytes"]) != stat.st_size):
+                    and int(transcript.meta["recording_size_bytes"]) != size):
                 continue
         except ValueError:
             continue
         linked = [note for note in summaries.get(transcript.path.name, [])
                   if linked_summary(note, transcript, vault)]
         if linked:
-            decision.transcript, decision.summaries = transcript, linked
-            decision.checks["linked_summaries"] = True
-            decision.action = "eligible"
-            decision.reason = "Age, filename, times, SHA-256 and linked summaries verified"
-            decision.code = "verified"
-            return decision
-    decision.checks["linked_summaries"] = False
-    return decision.keep("no_summary", "No nonempty summary with matching source and prev link")
+            return transcript, linked
+    return None, []
 
 
 def evidence_unchanged(decision: Decision) -> bool:
@@ -318,6 +346,161 @@ def evidence_unchanged(decision: Decision) -> bool:
                 or current.meta != note.meta or current.body != note.body):
             return False
     return True
+
+
+def evaluate_device_recording(recording: recorder_device.DeviceRecording,
+                              transcripts: dict, summaries: dict, tz: ZoneInfo,
+                              cutoff: datetime, vault: Path | None = None,
+                              progress=None, retention_days: float | None = None,
+                              source: Path | None = None) -> Decision:
+    """Verify one recording that sits on the USB voice recorder.
+
+    Reading the device is expensive, so every check that runs without the
+    file content comes first: age (from the device listing), transcript
+    name, recorded SHA-256 field and byte size, and the linked summaries.
+    Only when all of those say the recording should be recycled is it
+    copied off the device once — the copy then provides the metadata probe
+    and the SHA-256, and the delete step re-verifies the original file
+    natively on the device before removing it permanently (the device is
+    removable media: Windows never offers the Recycle Bin there).
+    """
+    decision = Decision(Path(recording.windows_path), label=recording.name,
+                        source=source, retention_days=retention_days, cutoff=cutoff)
+    decision.checks["old_modification_time"] = recording.mtime < cutoff.timestamp()
+    if not decision.checks["old_modification_time"]:
+        return decision.keep("too_recent",
+                             f"Modified within {retention_window(retention_days)}")
+    candidates = transcripts.get(recording.name, [])
+    decision.checks["source_filename"] = bool(candidates)
+    if not candidates:
+        return decision.keep("no_transcript",
+                             "No nonempty transcript with this source filename")
+    hashed = [note for note in candidates if HASH.fullmatch(
+        note.meta.get("recording_sha256", ""))]
+    if not hashed:
+        return decision.keep("missing_hash",
+                             "Matching transcript has no valid recording SHA-256")
+    sized = []
+    for note in hashed:
+        try:
+            if int(note.meta.get("recording_size_bytes", recording.size)) == recording.size:
+                sized.append(note)
+        except ValueError:
+            pass
+    if not sized:
+        return decision.keep("size_mismatch",
+                             "Transcript recording byte size does not match")
+    if progress:
+        progress("checking linked summaries", progress=.1)
+    transcript, linked = linked_evidence(sized, summaries, vault, recording.size)
+    if transcript is None:
+        decision.checks["linked_summaries"] = False
+        return decision.keep("no_summary",
+                             "No nonempty summary with matching source and prev link")
+    decision.transcript, decision.summaries = transcript, linked
+
+    # All note-side checks passed: fetch the file content once and verify it.
+    if progress:
+        progress("copying recording for verification", progress=.3)
+    temp = recorder_device.copy_recording(
+        recording, recorder_device.TEMP_DIR / "verify")
+    try:
+        decision.checks["copied_for_verification"] = True
+        verified = evaluate(temp, transcripts, summaries, tz, cutoff, vault,
+                            progress, source=source, retention_days=retention_days)
+        decision.checks.update(verified.checks)
+        decision.size = verified.size
+        decision.digest = verified.digest
+        decision.signature = verified.signature
+        if verified.action != "eligible":
+            decision.action, decision.code = verified.action, verified.code
+            decision.reason = verified.reason
+            return decision
+        decision.checks["evidence_unchanged"] = evidence_unchanged(verified)
+        if not decision.checks["evidence_unchanged"]:
+            return decision.keep(
+                "changed", "Recording or transcript/summary changed; recording kept")
+        decision.action = "eligible"
+        decision.reason = ("Age, filename, times, SHA-256 and linked summaries "
+                           "verified")
+        decision.code = "verified"
+        return decision
+    finally:
+        temp.unlink(missing_ok=True)  # scratch copy; the device keeps the original
+
+
+def clean_device_recordings(entries: list[tuple[RecordingSource,
+                                                   recorder_device.RecorderDevice,
+                                                   list[recorder_device.DeviceRecording],
+                                                   datetime | None]],
+                            transcripts: dict, summaries: dict, tz: ZoneInfo, *,
+                            vault: Path | None, dry_run: bool) -> tuple[int, int]:
+    """Evaluate and recycle recordings found on discovered recorder devices.
+
+    ``entries`` holds ``(source, device, recordings, cutoff)`` per
+    discovered device.  Returns ``(recycled, failed)`` counts; every
+    decision is recorded like the folder-based ones.
+    """
+    recycled = failed = 0
+    for source, device, recordings, cutoff in entries:
+        for recording in recordings:
+            if not dry_run:
+                status.item_started("cleanup", recording.name,
+                                    recording=recording.windows_path,
+                                    source=device.name)
+            report_progress = (None if dry_run else
+                               lambda phase, **details:
+                               status.item_progress("cleanup", phase, **details))
+            decision = Decision(Path(recording.windows_path), label=recording.name,
+                                source=Path(device.name),
+                                retention_days=source.trash_after_days,
+                                cutoff=cutoff)
+            try:
+                if source.trash_after_days is None:
+                    decision.keep("retention_disabled",
+                                  "Recycling is disabled for this source")
+                else:
+                    decision = evaluate_device_recording(
+                        recording, transcripts, summaries, tz, cutoff, vault,
+                        report_progress, retention_days=source.trash_after_days,
+                        source=Path(device.name))
+                if decision.action == "eligible":
+                    if dry_run:
+                        decision.action = "would_recycle"
+                        recycled += 1
+                        LOG.info("Would recycle: %s (transcript %s; %s linked summaries)",
+                                 decision.name, decision.transcript.path.name,
+                                 len(decision.summaries))
+                    else:
+                        decision.action = "recycling"
+                        record_decision(decision)
+                        status.item_progress(
+                            "cleanup", "deleting verified recording", progress=.8,
+                            transcript=str(decision.transcript.path),
+                            summaries=[str(note.path) for note in decision.summaries],
+                            sha256_verified=True)
+                        delete_windows_file(recording.windows_path,
+                                            decision.digest, decision.size, cutoff)
+                        decision.action = "recycled"
+                        recycled += 1
+                        LOG.info("Recycled (deleted): %s", decision.name)
+                if decision.action == "kept":
+                    LOG.info("Kept: %s (%s)", decision.name, decision.reason)
+                if not dry_run:
+                    record_decision(decision)
+                    status.item_progress("cleanup", decision.action, progress=1,
+                                         action=decision.action, reason=decision.reason)
+                    status.item_finished("cleanup", ok=True)
+            except Exception as exc:
+                failed += 1
+                message = redact(str(exc) or type(exc).__name__)
+                LOG.error("Cleanup failed for %s: %s", decision.name, message)
+                decision.action, decision.reason, decision.code = "failed", message, "error"
+                if not dry_run:
+                    record_decision(decision)
+                    status.add_step_error("cleanup", recording.name, message)
+                    status.item_finished("cleanup", ok=False)
+    return recycled, failed
 
 
 def record_decision(decision: Decision) -> None:
@@ -361,13 +544,42 @@ def clean_recordings(sources: list[Path | RecordingSource], notes: Path, tz: Zon
             if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
                 owners[path.absolute()] = folder
     recordings = sorted(owners)
+    # Discover recorder devices before any status write: a bad retention or
+    # a discovery failure must fail closed with no actions at all.
+    device_entries: list[tuple[RecordingSource, recorder_device.RecorderDevice,
+                               list[recorder_device.DeviceRecording],
+                               datetime | None]] = []
+    for source in sources:
+        if not (isinstance(source, RecordingSource) and source.discover):
+            continue
+        cutoff = (None if source.trash_after_days is None
+                  else retention_cutoff(current, source.trash_after_days))
+        try:
+            device = recorder_device.discover_recorder()
+        except Exception as exc:
+            LOG.error("Recorder discovery failed (%s); nothing will be "
+                      "recycled from the recorder", redact(str(exc)))
+            continue
+        if device is None:
+            LOG.info("Recorder not plugged in; skipping: %s", source.discover)
+            continue
+        try:
+            on_device = recorder_device.list_recordings(device)
+        except Exception as exc:
+            LOG.error("Listing the recorder failed (%s); nothing will be "
+                      "recycled from it", redact(str(exc)))
+            continue
+        device_entries.append((source, device, on_device, cutoff))
     enabled = {path: cutoff for path, cutoff in cutoffs.items() if cutoff is not None}
     transcripts, summaries = index_notes(notes)
     if not dry_run:
         status.step_started("cleanup", {
-            "total": len(recordings),
+            "total": len(recordings) + sum(len(entry[2]) for entry in device_entries),
             "cutoff": min(enabled.values()).isoformat() if enabled else None,
-            "cutoffs": {str(path): cutoff.isoformat() for path, cutoff in enabled.items()},
+            "cutoffs": {**{str(path): cutoff.isoformat()
+                           for path, cutoff in enabled.items()},
+                        **{entry[1].name: entry[3].isoformat()
+                           for entry in device_entries if entry[3] is not None}},
             "phase": "checking recording evidence", "recycled": 0, "kept": 0,
             "decisions": [], "bytes_recycled": 0, "weight_unit": "recordings",
         })
@@ -425,6 +637,11 @@ def clean_recordings(sources: list[Path | RecordingSource], notes: Path, tz: Zon
                 record_decision(decision)
                 status.add_step_error("cleanup", path.name, message)
                 status.item_finished("cleanup", ok=False)
+    device_recycled, device_failed = clean_device_recordings(
+        device_entries, transcripts, summaries, tz,
+        vault=vault, dry_run=dry_run)
+    recycled += device_recycled
+    failed += device_failed
     if not dry_run:
         status.step_finished("cleanup", ok=not failed)
     print(f"recycled: {recycled}" + (" (dry run)" if dry_run else ""), flush=True)

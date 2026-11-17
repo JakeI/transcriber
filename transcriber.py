@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Transcribe Windows Sound Recorder audio files into Obsidian markdown notes.
+"""Transcribe Windows Sound Recorder, StreamTap and USB voice recorder
+audio files into Obsidian markdown notes.
 
 For every audio file in the recordings folder that does not yet have a
 transcript note, runs Whisper (via faster-whisper) and writes one markdown
@@ -21,7 +22,9 @@ Configuration comes from the user-config YAML; legacy environment overrides:
 
 Timestamps: the embedded media `creation_time` is the moment the recording
 STARTED (verified against recordings whose mtime equals creation_time plus
-the media duration); the recording end is start plus duration.  Titles and
+the media duration); the recording end is start plus duration.  Recorders
+without tags give the start in their file names (YYYYMMDDHHMMSS.WAV =
+voice recorder start, StreamTap_... = StreamTap session stop).  Titles and
 readable times use the 24-hour `HH:MM` form; file names cannot contain ':'
 and therefore use compact `HHMM` / `HHMMSS` numbers instead.
 
@@ -47,6 +50,7 @@ from zoneinfo import ZoneInfo
 
 from diagnostics import configure, redact
 from recording_identity import fingerprint, sha256_file
+import recorder
 import status
 
 AUDIO_EXTENSIONS = {".m4a", ".wav", ".mp3", ".wma", ".flac", ".ogg", ".opus",
@@ -90,6 +94,8 @@ def recorder_name(source: Path) -> str:
         return "Windows Sound Recorder"
     if "StreamTap" in s:
         return "StreamTap"
+    if s.rstrip("/") == str(recorder.TEMP_DIR):
+        return recorder.LABEL
     return source.name
 
 
@@ -218,15 +224,26 @@ def probe_metadata(path: Path, tz: ZoneInfo) -> Meta:
     # creation_time may live in the container tags or in stream tags.
     # It marks when the recording STARTED: for the Windows Sound Recorder
     # recordings checked, the file mtime equals creation_time plus the
-    # media duration (plus the brief file-close lag).
-    creation = fmt.get("tags", {}).get("creation_time")
+    # media duration (plus the brief file-close lag).  ffprobe emits a
+    # null tags object for WAV files without tags, hence the `or {}`.
+    creation = (fmt.get("tags") or {}).get("creation_time")
     if not creation:
         for stream in data.get("streams", []):
-            creation = stream.get("tags", {}).get("creation_time")
+            creation = (stream.get("tags") or {}).get("creation_time")
             if creation:
                 break
     if creation:
         meta.started_at = parse_creation_time(creation, tz)
+
+    # Digital voice recorders write no tags either, but name their files
+    # YYYYMMDDHHMMSS.WAV where the stamp is the moment the recording
+    # STARTED (the mtime is start plus duration plus the file-close lag).
+    if meta.started_at is None and meta.ended_at is None:
+        recorder_start = recorder_start_time(path, tz)
+        if recorder_start is not None:
+            LOG.debug("Using voice recorder file name start time for %s: %s",
+                      path.name, recorder_start)
+            meta.started_at = recorder_start
 
     # StreamTap writes no tags, but its file names end with the moment the
     # recording session was stopped (the mtime is always slightly later and
@@ -333,6 +350,30 @@ def streamtap_end_time(path: Path, tz: ZoneInfo) -> datetime | None:
     return session_end - timedelta(seconds=remaining)
 
 
+_RECORDER_STAMP_RE = re.compile(
+    r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.wav$", re.IGNORECASE)
+
+
+def recorder_start_time(path: Path, tz: ZoneInfo) -> datetime | None:
+    """Start time of a voice recorder recording from its file name.
+
+    Digital voice recorders name their recordings ``YYYYMMDDHHMMSS.WAV``
+    where the stamp (in the device's local time) is the moment the
+    recording started; the file modification time is start plus duration
+    plus the brief file-close lag, so the file name is the more exact end
+    of the two bounds.
+    """
+    match = _RECORDER_STAMP_RE.match(path.name)
+    if not match:
+        return None
+    try:
+        return datetime(*(int(group) for group in match.groups()), tzinfo=tz)
+    except ValueError:
+        LOG.warning("Voice recorder file name has an invalid date: %s",
+                    path.name)
+        return None
+
+
 def _ffprobe_duration(path: Path) -> float | None:
     """Duration of an audio file in seconds, or None if it cannot be read."""
     try:
@@ -370,6 +411,27 @@ def existing_notes(dest: Path) -> dict[str, str]:
             notes[note.name] = note_source(note)
             LOG.debug("Existing transcript: %s; source=%s", note.name, notes[note.name])
     return notes
+
+
+def note_sizes_by_source(dest: Path) -> dict[str, set[int]]:
+    """Map of recording source file name -> recording byte sizes in notes.
+
+    Used to decide whether a device recording still needs to be pulled:
+    recorders may reuse file names (e.g. after the device is wiped), so a
+    source name alone does not prove a note describes the same recording.
+    """
+    sizes: dict[str, set[int]] = {}
+    if dest.is_dir():
+        for note in dest.glob(f"{NOTE_PREFIX}*.md"):
+            source = note_source(note)
+            if not source:
+                continue
+            match = re.search(
+                r'^recording_size_bytes:\s*"?(\d+)"?\s*$',
+                note.read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+            if match:
+                sizes.setdefault(source, set()).add(int(match.group(1)))
+    return sizes
 
 
 def free_variant(dest: Path, stem: str, taken: set[str]) -> Path:
@@ -773,8 +835,8 @@ def _main(args: argparse.Namespace, cfg) -> int:
     language = resolve(args.language, "TRANSCRIBER_LANGUAGE")
 
     # YAML preserves paths containing colons, including native Windows paths.
-    sources = [source.path for source in cfg.recording_sources(os.environ)]
-    if not sources:
+    configured = cfg.recording_sources(os.environ)
+    if not configured:
         die("no recording folders configured in config.yaml sources or TRANSCRIBER_SOURCE")
     if not args.dry_run:
         dest.mkdir(parents=True, exist_ok=True)
@@ -783,8 +845,60 @@ def _main(args: argparse.Namespace, cfg) -> int:
     except Exception:
         die(f"unknown time zone: {tz_name}")
 
+    notes = existing_notes(dest)
+    sources_done = set(notes.values())
+    note_sizes = note_sizes_by_source(dest)
+
     recordings: list[tuple[Path, str]] = []
-    for src_dir in sources:
+    device_copies: set[Path] = set()
+    # Names whose existing transcript does not cover the device file's size
+    # (e.g. the recorder re-used a file name after a wipe): re-transcribe.
+    device_retranscribe: set[str] = set()
+    dry_run_listings: list[str] = []
+    for source in configured:
+        if source.discover:
+            # The recorder is found by signature, not by drive letter; its
+            # recordings are pulled one by one into the scratch directory.
+            try:
+                device = recorder.discover_recorder()
+            except Exception as exc:
+                die(f"voice recorder discovery failed: {redact(str(exc))}")
+            if device is None:
+                log("voice recorder not plugged in; skipping that source")
+                continue
+            LOG.info("Recorder found: %s", device.name)
+            if not args.dry_run:
+                shutil.rmtree(recorder.TEMP_DIR, ignore_errors=True)  # crashed-run leftovers
+                recorder.TEMP_DIR.mkdir(parents=True, exist_ok=True)
+            pulled = skipped_done = 0
+            for rec in recorder.list_recordings(device):
+                if rec.still_recording():
+                    log(f"still recording on the device, skipped for now: {rec.name}")
+                    continue
+                if rec.size in note_sizes.get(rec.name, ()):
+                    skipped_done += 1
+                    LOG.debug("%s: an existing transcript already covers this size", rec.name)
+                    continue
+                if rec.name in sources_done:
+                    device_retranscribe.add(rec.name)  # same name, new content
+                if args.dry_run:
+                    dry_run_listings.append(rec.name)
+                    log(f"  would transcribe: {rec.name} (from {device.name})")
+                    continue
+                try:
+                    temp = recorder.copy_recording(rec)
+                except Exception as exc:
+                    die(f"copying {rec.name} from {device.name} failed: "
+                        f"{redact(str(exc))}")
+                device_copies.add(temp)
+                recordings.append((temp, recorder.LABEL))
+                pulled += 1
+                LOG.debug("Fetched from %s: %s (%s bytes)", device.name, rec.name, rec.size)
+            if pulled == 0 and skipped_done:
+                log(f"voice recorder: {skipped_done} recording(s), "
+                    "all already transcribed")
+            continue
+        src_dir = source.path
         LOG.debug("Scanning source folder: %s", src_dir)
         if not src_dir.is_dir():
             LOG.warning("Recordings folder not found, skipping: %s", src_dir)
@@ -796,6 +910,9 @@ def _main(args: argparse.Namespace, cfg) -> int:
                 LOG.debug("Found recording: %s (%s, %s bytes)", f, app, f.stat().st_size)
     recordings.sort(key=lambda item: item[0])
     if not recordings:
+        if dry_run_listings:
+            result(f"transcripts: {len(dry_run_listings)} (dry run)")
+            return 0
         if not args.dry_run:
             status.step_started("transcribe", {"total": 0})
             status.step_finished("transcribe", ok=True)
@@ -803,14 +920,14 @@ def _main(args: argparse.Namespace, cfg) -> int:
         result("transcripts: 0")
         return 0
 
-    notes = existing_notes(dest)
     sources_done = set(notes.values())
     for f, _ in recordings:
         LOG.debug("%s: %s", f.name,
                   "forced" if args.force else "skip (existing transcript source matches)"
                   if f.name in sources_done else "pending (no transcript source matches)")
     pending = [(f, app) for f, app in recordings
-               if args.force or f.name not in sources_done]
+               if args.force or f.name not in sources_done
+               or f.name in device_retranscribe]
     log(f"{len(pending)} of {len(recordings)} recording(s) to transcribe")
     if args.dry_run:
         for f, app in pending:
@@ -918,6 +1035,9 @@ def _main(args: argparse.Namespace, cfg) -> int:
             transcribed += 1
             status.item_finished("transcribe", ok=True, written=1)
             log(f"  wrote: {dest_path} ({time.monotonic() - started:.1f}s)")
+            if f in device_copies:
+                f.unlink(missing_ok=True)  # scratch copy; the device keeps the original
+                device_copies.discard(f)
         except KeyboardInterrupt:
             status.add_step_error("transcribe", f.name, "interrupted")
             raise

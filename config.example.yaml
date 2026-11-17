@@ -27,6 +27,9 @@
 #   - path: ~/recordings/other
 #     trash_after_days: false          # never recycle this folder
 #   - path: $XDG_MUSIC_DIR/recordings  # $VAR and ~ are expanded
+#   - discover: voice-recorder         # USB voice recorder: found by its
+#     trash_after_days: 7              # RECORD folder signature, not by a
+#                                      # drive letter; see docs/wav-proposal.md
 
 # ---------------------------------------------------------------------------
 # Locations (defaults below are unset; the pipeline requires them)
