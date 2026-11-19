@@ -83,10 +83,15 @@ class CleanupSafetyTest(unittest.TestCase):
         path.write_text("\n".join(lines) + "\n")
 
     def clean(self, dry_run=False):
+        # Explicit retention: legacy plain Path sources are disabled by
+        # default now, so the safety tests configure the 7-day window (AGE)
+        # themselves.
         with patch.object(cleanup, "probe_metadata", return_value=self.meta), \
              contextlib.redirect_stdout(io.StringIO()):
             return cleanup.clean_recordings(
-                [self.recordings], self.notes, ZoneInfo("UTC"),
+                [config.RecordingSource(self.recordings,
+                                        cleanup.AGE / timedelta(days=1))],
+                self.notes, ZoneInfo("UTC"),
                 vault=self.notes.parent, now=NOW, dry_run=dry_run)
 
     def test_valid_proof_requires_all_checks(self):
@@ -308,14 +313,18 @@ class PerSourceRetentionTest(unittest.TestCase):
     def test_policy_resolution_rules(self):
         folder = Path("/tmp/opencode/policy-folder")
         legacy = cleanup.source_policies([folder])[folder]
-        self.assertEqual(legacy.trash_after_days, 7.0)
+        # Legacy plain Path sources have no configured policy: recycling is
+        # disabled (strictly opt-in).
+        self.assertEqual(legacy.trash_after_days, cleanup.DEFAULT_RETENTION_DAYS)
+        self.assertIsNone(legacy.trash_after_days)
         self.assertEqual(legacy.path, folder.absolute())
         for sources, expected in (
             ((config.RecordingSource(folder, 3.0), config.RecordingSource(folder, 30.0)), 30.0),
             ((config.RecordingSource(folder, 30.0), config.RecordingSource(folder, 3.0)), 30.0),
             ((config.RecordingSource(folder, 3.0), config.RecordingSource(folder, None)), None),
             ((config.RecordingSource(folder, None), config.RecordingSource(folder, 3.0)), None),
-            ((folder, config.RecordingSource(folder, 3.0)), 7.0),
+            # A disabled legacy Path entry wins over any configured retention.
+            ((folder, config.RecordingSource(folder, 3.0)), None),
             ((folder, config.RecordingSource(folder, None)), None),
         ):
             with self.subTest(sources=repr(sources)):
@@ -388,25 +397,36 @@ class PerSourceRetentionTest(unittest.TestCase):
                 recycle.assert_not_called()
                 self.assertEqual(status.read()["cleanup"]["decisions"][0]["retention_days"], 30.0)
 
-    def test_legacy_path_entries_keep_the_seven_day_default(self):
-        with patch.object(cleanup, "recycle_recording") as recycle:
+    def test_legacy_path_entries_are_disabled_by_default(self):
+        # Legacy plain Path sources have no configured policy: nothing is
+        # recycled, hashed or probed.
+        with patch.object(cleanup, "recycle_recording") as recycle, \
+             patch.object(cleanup, "probe_metadata") as probed, \
+             patch.object(cleanup, "sha256_file") as hashed:
             self.assertEqual(self.clean([self.recordings]), 0)
-        recycle.assert_called_once()
-        _, _, _, cutoff = recycle.call_args.args
-        self.assertEqual(cutoff, NOW - cleanup.AGE)
+        for mock in (recycle, probed, hashed):
+            mock.assert_not_called()
+        self.assertTrue(self.audio.exists())
         decision = status.read()["cleanup"]["decisions"][0]
-        self.assertEqual(decision["retention_days"], 7.0)
-        self.assertEqual(decision["cutoff"], (NOW - cleanup.AGE).isoformat())
+        self.assertEqual(decision["action"], "kept")
+        self.assertEqual(decision["reason_code"], "retention_disabled")
+        self.assertIsNone(decision["retention_days"])
+        self.assertIsNone(decision["cutoff"])
 
     def test_legacy_path_and_configured_duplicate_are_resolved_conservatively(self):
-        # The same folder as a legacy Path (7 days) and a 3-day policy: the
-        # longest retention wins, so deduplication cannot shorten a policy.
-        with patch.object(cleanup, "recycle_recording") as recycle:
+        # The same folder as a legacy Path (no policy: disabled) and a 3-day
+        # policy: the disabled one wins, so deduplication cannot re-enable
+        # recycling.
+        with patch.object(cleanup, "recycle_recording") as recycle, \
+             patch.object(cleanup, "probe_metadata") as probed:
             self.assertEqual(self.clean([self.recordings,
                                          config.RecordingSource(self.recordings, 3.0)]), 0)
-        recycle.assert_called_once()
+        recycle.assert_not_called()
+        probed.assert_not_called()
+        self.assertTrue(self.audio.exists())
         decision = status.read()["cleanup"]["decisions"][0]
-        self.assertEqual(decision["retention_days"], 7.0)
+        self.assertEqual(decision["reason_code"], "retention_disabled")
+        self.assertIsNone(decision["retention_days"])
 
     def test_invalid_retention_fails_closed_without_any_action(self):
         for bad in (0, -3, "ten", True, float("nan"), float("inf"), float("-inf"), 10 ** 300):
@@ -481,6 +501,21 @@ status_file: {self.status_file}
                 self.assertEqual(data["cleanup"]["kept"], 1)
                 self.assertEqual(data["cleanup"]["decisions"][0]["reason_code"],
                                  "retention_disabled")
+
+    def test_omitted_or_null_retention_disables_recycling(self):
+        # Retention is strictly opt-in: an omitted or null trash_after_days
+        # never recycles, hashes or probes.
+        for retention in ("", "trash_after_days: null"):
+            with self.subTest(retention=retention or "omitted"):
+                with patch.object(cleanup, "sha256_file") as hashed:
+                    recycle, data = self.main(self.write_config(retention=retention))
+                recycle.assert_not_called()
+                hashed.assert_not_called()
+                self.assertTrue(self.audio.exists())
+                self.assertEqual(data["cleanup"]["kept"], 1)
+                self.assertEqual(data["cleanup"]["decisions"][0]["reason_code"],
+                                 "retention_disabled")
+                self.assertIsNone(data["cleanup"]["decisions"][0]["retention_days"])
 
     def test_dry_run_never_writes_status_or_recycles(self):
         before = {p: p.read_bytes() for p in (self.audio, self.transcript, self.summary)}

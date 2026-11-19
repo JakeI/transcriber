@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import transcriber
+from word_alignment import AlignmentResult
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -76,7 +77,7 @@ class EngineKitTest(unittest.TestCase):
                 transcriber.transcribe(Path("fake.m4a"), "small", None,
                                        False, "kit")
 
-    def test_kit_plain_text_is_split_over_speech(self) -> None:
+    def test_kit_plain_text_uses_word_alignment_not_proportional_timing(self) -> None:
         import engine_kit
         import types
 
@@ -89,13 +90,15 @@ class EngineKitTest(unittest.TestCase):
                 engine_kit, "transcribe_kit",
                 return_value={"segments": segments, "language": "de",
                               "model": "whisper-1", "duration": 20.0}), \
-             patch.dict(sys.modules, {"diarize": fake}):
+              patch.dict(sys.modules, {"diarize": fake}), \
+              patch("word_alignment.align_transcript", return_value=AlignmentResult(
+                  [{"start": 0.0, "end": 1.0, "text": "Erster Satz."},
+                   {"start": 13.0, "end": 14.0, "text": "Zweiter Satz."}],
+                  "de", "forced_alignment")):
             body, detected, label, _participants = transcriber.transcribe(
                 Path("fake.mp3"), "small", None, True, "kit",
                 diarization=False)
-        # The plain text was spread over the two speech regions; the VAD
-        # gap between them separates the paragraphs, which now carry
-        # (approximate) time stamps instead of the 0→0 blob.
+        # Word timing, not a VAD duration share, determines these positions.
         self.assertEqual(body,
                          "[00:00:00] Erster Satz.\n\n[00:00:13] Zweiter Satz.")
         self.assertEqual(label, "kit/whisper-1")
@@ -207,8 +210,10 @@ class DiarizationIntegrationTest(unittest.TestCase):
                                         "language": "de",
                                         "model": "whisper-1",
                                         "duration": 6.0}), \
-             patch.object(diarize, "assign_speakers",
-                          side_effect=fake_assign):
+              patch.object(diarize, "assign_speakers",
+                           side_effect=fake_assign), \
+              patch("word_alignment.align_transcript", return_value=AlignmentResult(
+                  segments, "de", "forced_alignment")):
             body, _detected, _label, participants = transcriber.transcribe(
                 Path("fake.m4a"), "small", None, False, "kit",
                 diarization=True)
@@ -242,9 +247,12 @@ class DiarizationIntegrationTest(unittest.TestCase):
                                         "language": "de",
                                         "model": "whisper-1",
                                         "duration": 1.0}), \
-             patch.object(diarize, "assign_speakers",
-                          return_value=[{"start": 0.0, "end": 1.0,
-                                         "text": "Only me."}]):
+              patch.object(diarize, "assign_speakers",
+                           return_value=[{"start": 0.0, "end": 1.0,
+                                          "text": "Only me."}]), \
+              patch("word_alignment.align_transcript", return_value=AlignmentResult(
+                  [{"start": 0.0, "end": 1.0, "text": "Only me."}],
+                  "de", "forced_alignment")):
             _body, _detected, _label, participants = transcriber.transcribe(
                 Path("fake.m4a"), "small", None, False, "kit",
                 diarization=True)
@@ -286,6 +294,24 @@ class CliForwardingTest(unittest.TestCase):
             cwd=self.root, env=self.env, capture_output=True, text=True,
             timeout=60)
         self.assertEqual(result.returncode, 2)
+
+    def test_speaker_hint_is_forwarded(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(PROJECT / "run.py"), "--step", "transcribe",
+             "--dry-run", "--verbose", "--speakers", "4"],
+            cwd=self.root, env=self.env, capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("--speakers 4", result.stdout + result.stderr)
+
+    def test_invalid_speaker_hint_fails(self) -> None:
+        for count in ("0", "17", "four"):
+            result = subprocess.run(
+                [sys.executable, str(PROJECT / "transcriber.py"),
+                 "--speakers", count, "--dry-run"],
+                cwd=self.root, env=self.env, capture_output=True, text=True,
+                timeout=60)
+            self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

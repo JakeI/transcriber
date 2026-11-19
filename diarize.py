@@ -9,13 +9,49 @@ Hugging Face token**:
 * Speaker embeddings: ``resemblyzer``'s ``VoiceEncoder``. Its pretrained
   weights are fetched once from a GitHub release (not gated by any account).
 * Clustering: threshold-based average-linkage agglomerative clustering on
-  cosine similarity, implemented with numpy only (no scipy). The default
-  similarity threshold is 0.68 — embeddings of the same speaker are usually
-  more similar than ~0.7 while different speakers fall below ~0.6, so any
-  value in the 0.6–0.75 range works; the threshold is nudged automatically
-  to honour ``min_speakers`` / ``max_speakers``.
-* Mapping: each transcript segment gets the speaker of the speech window with
-  the largest time overlap (ties/holes broken by nearest window midpoint).
+  cosine similarity via scipy's ``linkage``/``fcluster`` (a hard runtime
+  dependency). Pairwise distances are condensed blockwise so memory stays
+  bounded, and a single dendrogram is built and re-cut for the threshold
+  search. The default similarity threshold is 0.68 — embeddings of the same
+  speaker are usually more similar than ~0.7 while different speakers fall
+  below ~0.6, so any value in the 0.6–0.75 range works; the threshold is
+  nudged automatically to honour ``min_speakers`` / ``max_speakers``, and
+  when both pin the same count (and there are enough samples) a
+  deterministic exact ``maxclust`` cut is used instead. A pure-numpy
+  fallback exists only for small inputs.
+* Mapping: each transcript segment gets the speaker with the largest total
+  overlap across that speaker's turn spans (aggregated per speaker, not won
+  by whichever equal-sized window happened to come first).
+
+Window policy (fixed short windows, bounded budget):
+
+* Speech is embedded in windows of at most 2.5 s that advance in 1.25 s
+  steps, so neighbouring windows overlap and the *whole* recording gets the
+  same window resolution. Long recordings no longer get longer — and hence
+  more blurred — windows; rapid turn-taking inside one window is what the
+  overlap is there to catch.
+* The number of windows is bounded (``_MAX_WINDOWS`` = 6000 — roughly two
+  hours of continuous speech, so a 32-minute meeting's ~1550 windows are
+  all embedded and the meeting is fully covered). Only a truly huge
+  recording exceeds the budget; when one does, windows are thinned
+  deterministically (every k-th window) and the uncovered speech stays
+  uncovered: mapping leaves segments there without a speaker label. Windows
+  are never lengthened to keep the count down, and a trailing piece of
+  speech shorter than the minimum window is dropped instead of being glued
+  onto the previous window across whatever silence follows it.
+
+Attribution policy (uncertainty stays uncertain):
+
+* Segments marked ``timing_unreliable`` and zero-duration words are never
+  labelled.
+* A segment that overlaps no embedded turn span (silence, or speech beyond
+  the embedding budget) gets no speaker — there is deliberately no
+  "nearest window" fallback across long silence.
+* When the two best speakers' overlaps are near-equal, attribution is
+  counted mixed and the segment gets ``UNKNOWN_SPEAKER`` instead of a
+  guess; ``Unknown speaker`` is excluded from ``count_speakers``.
+* Speaker numbers are assigned once per recording, ordered by first
+  appearance, so they stay stable across the whole note.
 
 Every step degrades gracefully: if a component is missing, the weights cannot
 be downloaded, or the audio cannot be read, a warning is logged on
@@ -91,13 +127,33 @@ _THRESHOLD_FLOOR = 0.30
 _THRESHOLD_CEILING = 0.95
 _THRESHOLD_STEP = 0.05
 
-# Speech windows are cut to at most this length before embedding (shorter
-# windows keep each embedding single-speaker); long files thin the windows
-# out so clustering stays cheap.
+# Speech is embedded in windows of at most this length, advancing in
+# ``_HOP_S`` steps so neighbouring windows overlap (~50 %). Fixed short
+# windows everywhere: window length never grows with the recording.
 _MAX_WINDOW_S = 2.5
+_HOP_S = 1.25
 _MIN_WINDOW_S = 0.4
 _MIN_EMBED_S = 0.4
-_MAX_WINDOWS = 300
+#: Embedding budget, sized for full coverage of real meetings: at 2.5 s
+#: windows on a 1.25 s hop (~0.8 windows per second of speech) a 32-minute
+#: meeting needs ~1550 windows and two hours of continuous speech ~5760 —
+#: all within budget. Only truly huge recordings exceed it; they get every
+#: k-th window (deterministic thinning) and the uncovered speech is left
+#: unlabelled rather than embedded with longer, more blurred windows. The
+#: scipy clustering path keeps the cost bounded at this scale (blockwise
+#: condensed distances, one dendrogram, ~144 MB of condensed float64 at
+#: 6000 windows).
+_MAX_WINDOWS = 6000
+#: Above this many embeddings, clustering without scipy raises instead of
+#: running the O(n³) pure-numpy fallback (scipy is a hard runtime
+#: dependency; the failure degrades gracefully in ``assign_speakers``).
+_NUMPY_FALLBACK_MAX_EMBEDDINGS = 500
+
+#: Label for mixed/uncertain attribution; excluded from ``count_speakers``.
+UNKNOWN_SPEAKER = "Unknown speaker"
+#: A segment whose runner-up speaker overlap reaches this fraction of the
+#: best speaker's overlap is treated as mixed attribution.
+_MIXED_RATIO = 0.9
 
 
 def assign_speakers(
@@ -111,8 +167,12 @@ def assign_speakers(
     """Return a new list of segments, each with a ``"speaker"`` key added.
 
     ``segments`` items must at least contain ``"start"``/``"end"`` in seconds.
-    The input list and its dicts are never mutated; labels are ordered by
-    first appearance. On any failure a warning is logged on
+    Segments marked ``timing_unreliable`` and zero-duration segments are
+    returned without a speaker key. The input list and its dicts are never
+    mutated; labels are ordered by first appearance. Segments whose time does
+    not overlap any identified turn span, and segments whose attribution is
+    mixed (two speakers with near-equal overlap), get ``UNKNOWN_SPEAKER``
+    instead of a guess. On any failure a warning is logged on
     ``recordings.diarize`` and the segments are returned unchanged (without
     speaker keys).
     """
@@ -128,13 +188,45 @@ def assign_speakers(
         return [dict(segment) for segment in segments]
 
 
+def diarize_turns(
+    audio_path: Any,
+    *,
+    min_speakers: int = 1,
+    max_speakers: int = 8,
+    progress=None,
+) -> list[dict]:
+    """Return the recording's speaker turns as ``{"start", "end", "speaker"}``.
+
+    Turns are merged from the overlapping embedding windows: consecutive
+    windows of the same speaker form one span; when the speaker changes, the
+    boundary is the midpoint of the overlap between the last window of the
+    old and the first window of the new speaker (window overlap makes exact
+    boundaries ambiguous; the midpoint splits the difference). Speaker
+    numbers follow global first appearance, so they match the labels
+    :func:`assign_speakers` produces for the same recording. On any failure a
+    warning is logged and an empty list is returned.
+    """
+    try:
+        chunks = _diarize_windows(audio_path, min_speakers, max_speakers, progress)
+    except Exception:
+        logger.warning(
+            "Speaker diarization failed; returning no turns", exc_info=True
+        )
+        return []
+    return _merge_turns(chunks)
+
+
 def count_speakers(segments: list[dict]) -> int:
-    """Return the number of distinct speakers in ``segments`` (0 if none)."""
+    """Return the number of distinct speakers in ``segments`` (0 if none).
+
+    ``UNKNOWN_SPEAKER`` entries (mixed/uncertain attribution) are excluded.
+    """
     return len(
         {
             segment["speaker"]
             for segment in segments
             if isinstance(segment, dict) and segment.get("speaker")
+            and segment["speaker"] != UNKNOWN_SPEAKER
         }
     )
 
@@ -157,8 +249,8 @@ def _load_audio(audio_path: Any) -> np.ndarray:
 def _detect_speech(audio: np.ndarray) -> list[tuple[float, float]]:
     """Return speech ``(start, end)`` windows in seconds via Silero VAD.
 
-    Falls back to uniform windows over the whole file when the VAD finds
-    nothing (or fails), so diarization still works on synthetic audio.
+    No detected speech means no speaker evidence. Never fabricate uniform
+    speech windows merely to obtain labels on silence or noise.
     """
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
@@ -177,11 +269,7 @@ def _detect_speech(audio: np.ndarray) -> list[tuple[float, float]]:
     ]
     chunks = _merge_overlapping(chunks)
     if not chunks:
-        logger.warning("VAD found no speech; using uniform windows instead")
-        duration = len(audio) / SAMPLE_RATE
-        chunks = [
-            (float(t), min(t + 5.0, duration)) for t in _arange(0.0, duration, 5.0)
-        ]
+        logger.warning("VAD found no speech; speaker attribution withheld")
     return chunks
 
 
@@ -206,21 +294,38 @@ def _merge_overlapping(chunks: list[tuple[float, float]]) -> list[tuple[float, f
 
 
 def _split_windows(chunks: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Split speech chunks into embedding windows of at most ``_MAX_WINDOW_S``."""
-    total = sum(end - start for start, end in chunks)
-    window = max(_MAX_WINDOW_S, total / _MAX_WINDOWS)
+    """Cut speech chunks into fixed short embedding windows.
+
+    Windows are at most ``_MAX_WINDOW_S`` long and advance in ``_HOP_S``
+    steps, so neighbouring windows overlap and every part of the recording
+    gets the same window resolution — long recordings do not get longer
+    (more blurred) windows. A window that would not extend past the previous
+    window's end is skipped, and a trailing piece of speech shorter than
+    ``_MIN_WINDOW_S`` is dropped rather than glued onto the previous window
+    across the silence that follows it. When the whole recording needs more
+    than ``_MAX_WINDOWS`` windows, they are thinned deterministically (every
+    k-th window is kept) and a warning is logged: the uncovered speech stays
+    uncovered, and mapping will leave segments there unlabelled.
+    """
     windows: list[tuple[float, float]] = []
     for start, end in chunks:
+        covered = start - 1.0
         t = start
-        while end - t >= window + _MIN_WINDOW_S:
-            windows.append((t, t + window))
-            t += window
-        if end - t >= _MIN_WINDOW_S:
-            windows.append((t, end))
-        elif windows:
-            # Tuck tiny remainders into the previous window.
-            prev_start, _ = windows[-1]
-            windows[-1] = (prev_start, end)
+        while end - t >= _MIN_WINDOW_S:
+            window_end = min(t + _MAX_WINDOW_S, end)
+            if window_end > covered:
+                windows.append((t, window_end))
+                covered = window_end
+            t += _HOP_S
+    if len(windows) > _MAX_WINDOWS:
+        keep = np.unique(
+            np.linspace(0, len(windows) - 1, _MAX_WINDOWS).astype(int)
+        )
+        logger.warning(
+            "Diarization embedding budget exceeded: %d windows needed, "
+            "keeping %d; speech between the kept windows will be left "
+            "without a speaker label", len(windows), len(keep))
+        windows = [windows[i] for i in keep]
     return windows
 
 
@@ -261,13 +366,56 @@ def _embed_chunks(
     return embedded
 
 
+def _condensed_cosine_distances(embeddings: np.ndarray) -> np.ndarray:
+    """Upper-triangular cosine distances in scipy's condensed form.
+
+    Computed in row blocks so the peak memory is the condensed array itself
+    (n·(n−1)/2 float64 ≈ 144 MB at the 6000-window budget) plus one
+    block×n similarity tile — never the full n×n matrix.
+    """
+    embeddings = np.asarray(embeddings, dtype=np.float64)
+    n = embeddings.shape[0]
+    condensed = np.empty(n * (n - 1) // 2, dtype=np.float64)
+    if n < 2:
+        return condensed
+    unit = embeddings / np.maximum(
+        np.linalg.norm(embeddings, axis=1, keepdims=True), 1e-12
+    )
+    block = 256
+    for i0 in range(0, n - 1, block):
+        i1 = min(i0 + block, n)
+        similarity = unit[i0:i1] @ unit.T
+        distance = np.clip(1.0 - similarity, 0.0, 2.0)
+        for local in range(i1 - i0):
+            i = i0 + local
+            offset = i * n - i * (i + 1) // 2
+            condensed[offset : offset + (n - i - 1)] = distance[local, i + 1 :]
+    return condensed
+
+
+def _cut_linkage(condensed: np.ndarray, similarity_threshold: float) -> list[int]:
+    """Build one average-linkage dendrogram and cut it at ``1 - threshold``."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+
+    tree = linkage(condensed, method="average")
+    cut = max(1e-12, 1.0 - similarity_threshold)
+    return [int(label) for label in fcluster(tree, t=cut, criterion="distance")]
+
+
 def _agglomerative_cluster(
     embeddings: np.ndarray, similarity_threshold: float
 ) -> list[int]:
     """Average-linkage agglomerative clustering on cosine similarity.
 
-    Merges clusters while their average pairwise cosine similarity is at least
-    ``similarity_threshold``. Returns one cluster label per embedding row.
+    Merges clusters while their average pairwise cosine similarity is at
+    least ``similarity_threshold`` — equivalent to cutting the average-
+    linkage dendrogram at the distance ``1 - similarity_threshold``. The
+    scipy path computes condensed pairwise distances blockwise and clusters
+    in O(n²) time and memory; the pure-numpy
+    ``_agglomerative_cluster_numpy`` is used only for small inputs when
+    scipy is unavailable — at real-recording scale it raises instead of
+    silently running an O(n³) Python loop. Returns one cluster label per
+    embedding row.
     """
     embeddings = np.asarray(embeddings, dtype=np.float64)
     if embeddings.ndim == 1:
@@ -278,9 +426,41 @@ def _agglomerative_cluster(
     if n == 1:
         return [0]
 
-    norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    unit = embeddings / norms
+    try:
+        import scipy.cluster.hierarchy  # noqa: F401  (availability probe)
+    except ImportError:
+        if n > _NUMPY_FALLBACK_MAX_EMBEDDINGS:
+            raise RuntimeError(
+                f"scipy is required to cluster {n} speaker embeddings; the "
+                "pure-numpy fallback is limited to small inputs"
+            ) from None
+        return _agglomerative_cluster_numpy(embeddings, similarity_threshold)
+    return _cut_linkage(
+        _condensed_cosine_distances(embeddings), similarity_threshold
+    )
+
+
+def _agglomerative_cluster_numpy(
+    embeddings: np.ndarray, similarity_threshold: float
+) -> list[int]:
+    """Average-linkage agglomerative clustering, pure numpy (scipy fallback).
+
+    Same merge rule as :func:`_agglomerative_cluster`: merge while the
+    average pairwise cosine similarity between two clusters is at least
+    ``similarity_threshold``.
+    """
+    embeddings = np.asarray(embeddings, dtype=np.float64)
+    if embeddings.ndim == 1:
+        embeddings = embeddings[None, :]
+    n = embeddings.shape[0]
+    if n == 0:
+        return []
+    if n == 1:
+        return [0]
+
+    unit = embeddings / np.maximum(
+        np.linalg.norm(embeddings, axis=1, keepdims=True), 1e-12
+    )
     cross = unit @ unit.T  # cross[i, j] = summed sim between clusters i and j
     np.fill_diagonal(cross, 0.0)
 
@@ -315,25 +495,69 @@ def _agglomerative_cluster(
 def _cluster_labels(
     embeddings: np.ndarray, min_speakers: int, max_speakers: int
 ) -> list[int]:
-    """Cluster embeddings, nudging the threshold to honour speaker bounds.
+    """Cluster embeddings, honouring the speaker bounds.
 
     A higher threshold fragments more (more clusters), a lower one merges
-    more (fewer clusters).
+    more (fewer clusters). Exactly one dendrogram is built; the threshold
+    search only re-cuts it, so honouring the bounds never costs a second
+    O(n²) linkage build. When ``min_speakers == max_speakers`` and there
+    are enough samples, a deterministic exact ``maxclust`` cut pins the
+    count — no threshold search that could overshoot the requested number.
+    (With perfectly identical embeddings all merge heights tie and no
+    horizontal cut can split them; the cut then honours ``max_speakers``
+    without fabricating speakers from identical audio.)
     """
     min_speakers = max(1, int(min_speakers))
     max_speakers = max(min_speakers, int(max_speakers))
+    embeddings = np.asarray(embeddings, dtype=np.float64)
+    if embeddings.ndim == 1:
+        embeddings = embeddings[None, :]
+    n = embeddings.shape[0]
+    if n == 0:
+        return []
+    if n == 1:
+        return [0]
+
+    try:
+        from scipy.cluster.hierarchy import fcluster, linkage
+    except ImportError:
+        if n > _NUMPY_FALLBACK_MAX_EMBEDDINGS:
+            raise RuntimeError(
+                f"scipy is required to cluster {n} speaker embeddings; the "
+                "pure-numpy fallback is limited to small inputs"
+            ) from None
+
+        def cluster(threshold: float) -> list[int]:
+            return _agglomerative_cluster_numpy(embeddings, threshold)
+
+    else:
+        tree = linkage(_condensed_cosine_distances(embeddings), method="average")
+
+        if min_speakers == max_speakers and n >= min_speakers:
+            return [
+                int(label)
+                for label in fcluster(tree, t=min_speakers, criterion="maxclust")
+            ]
+
+        def cluster(threshold: float) -> list[int]:
+            cut = max(1e-12, 1.0 - threshold)
+            return [
+                int(label)
+                for label in fcluster(tree, t=cut, criterion="distance")
+            ]
+
     threshold = SIMILARITY_THRESHOLD
-    labels = _agglomerative_cluster(embeddings, threshold)
+    labels = cluster(threshold)
 
     def count(lbs: list[int]) -> int:
         return len(set(lbs))
 
     while count(labels) < min_speakers and threshold < _THRESHOLD_CEILING:
         threshold += _THRESHOLD_STEP
-        labels = _agglomerative_cluster(embeddings, threshold)
+        labels = cluster(threshold)
     while count(labels) > max_speakers and threshold > _THRESHOLD_FLOOR:
         threshold -= _THRESHOLD_STEP
-        labels = _agglomerative_cluster(embeddings, threshold)
+        labels = cluster(threshold)
     return labels
 
 
@@ -347,43 +571,94 @@ def _name_speakers(chunks: list[dict], labels: list[int]) -> None:
         chunk["speaker"] = f"Speaker {order[label]}"
 
 
+def _merge_turns(chunks: list[dict]) -> list[dict]:
+    """Merge embedded windows into non-overlapping per-speaker turn spans.
+
+    Only touching or overlapping windows of the same speaker merge into one
+    span. A gap between two windows — even of the same speaker — stays a
+    gap: speech that was never embedded is never silently claimed by the
+    surrounding turns, and nothing is attributed inside it. When the
+    speaker changes within the touching/overlap region of two windows, the
+    boundary is the midpoint of that region and the previous speaker's
+    span end is reduced to it, so the ambiguous part is split between the
+    speakers instead of being given to both.
+    """
+    turns: list[dict] = []
+    for chunk in sorted(chunks, key=lambda c: (c["start"], c["end"])):
+        speaker = chunk["speaker"]
+        start, end = chunk["start"], chunk["end"]
+        if turns and start <= turns[-1]["end"] + 1e-9:
+            previous = turns[-1]
+            if speaker == previous["speaker"]:
+                previous["end"] = max(previous["end"], end)
+                continue
+            boundary = (previous["end"] + start) / 2.0
+            previous["end"] = min(previous["end"], boundary)
+            if boundary < end:
+                turns.append(
+                    {"start": boundary, "end": end, "speaker": speaker}
+                )
+            continue
+        turns.append({"start": start, "end": end, "speaker": speaker})
+    return turns
+
+
 def _map_segments_to_speakers(
-    segments: list[dict], chunks: list[dict]
+    segments: list[dict], turns: list[dict]
 ) -> list[dict]:
-    """Attach the dominant-overlap speaker of each chunk to every segment."""
+    """Attach a speaker to every segment based on per-speaker overlap sums.
+
+    Each speaker's overlap with the segment is aggregated across all of that
+    speaker's turn spans — a single window/span can no longer win merely by
+    being encountered first among equal-sized windows. Any ``speaker`` key
+    already present on a segment is removed first: labels are recomputed
+    from the turn spans alone, so stale labels can never survive — segments
+    that end up unlabelled (``timing_unreliable``, zero/negative or
+    non-finite times, no overlapping span) stay unlabelled. A near-tie
+    between the two best speakers counts as mixed attribution and gets
+    ``UNKNOWN_SPEAKER`` rather than a guess. The input list and its dicts
+    are never mutated.
+    """
     mapped: list[dict] = []
     for segment in segments:
         segment = dict(segment)
-        start = float(segment.get("start", 0.0))
-        end = float(segment.get("end", 0.0))
-        best_label: str | None = None
-        best_overlap = 0.0
-        nearest_label: str | None = None
-        nearest_dist = math.inf
-        for chunk in chunks:
-            overlap = min(end, chunk["end"]) - max(start, chunk["start"])
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best_label = chunk["speaker"]
-            dist = abs(
-                (start + end) / 2 - (chunk["start"] + chunk["end"]) / 2
-            )
-            if dist < nearest_dist:
-                nearest_dist = dist
-                nearest_label = chunk["speaker"]
-        label = best_label or nearest_label
-        if label:
-            segment["speaker"] = label
+        segment.pop("speaker", None)  # never keep a label from upstream
+        try:
+            start = float(segment.get("start", 0.0))
+            end = float(segment.get("end", 0.0))
+        except (TypeError, ValueError):
+            mapped.append(segment)
+            continue
+        if (
+            not segment.get("timing_unreliable")
+            and math.isfinite(start)
+            and math.isfinite(end)
+            and 0.0 <= start < end
+        ):
+            overlap_by_speaker: dict[str, float] = {}
+            for turn in turns:
+                overlap = min(end, turn["end"]) - max(start, turn["start"])
+                if overlap > 0.0:
+                    speaker = turn["speaker"]
+                    overlap_by_speaker[speaker] = (
+                        overlap_by_speaker.get(speaker, 0.0) + overlap
+                    )
+            if overlap_by_speaker:
+                ranked = sorted(
+                    overlap_by_speaker.items(), key=lambda kv: (-kv[1], kv[0])
+                )
+                if len(ranked) > 1 and ranked[1][1] >= _MIXED_RATIO * ranked[0][1]:
+                    segment["speaker"] = UNKNOWN_SPEAKER
+                else:
+                    segment["speaker"] = ranked[0][0]
         mapped.append(segment)
     return mapped
 
 
-def _diarize(
-    audio_path: Any, segments: list[dict], min_speakers: int, max_speakers: int,
-    progress=None,
+def _diarize_windows(
+    audio_path: Any, min_speakers: int, max_speakers: int, progress=None,
 ) -> list[dict]:
-    if not segments:
-        return []
+    """Decode, detect speech, embed, cluster and name; return named windows."""
     if progress:
         progress("decoding audio", 0)
     audio = _load_audio(audio_path)
@@ -409,4 +684,15 @@ def _diarize(
     _name_speakers(embedded, labels)
     if progress:
         progress("mapping speaker turns", 1, speakers=len(set(labels)))
-    return _map_segments_to_speakers(segments, embedded)
+    return embedded
+
+
+def _diarize(
+    audio_path: Any, segments: list[dict], min_speakers: int, max_speakers: int,
+    progress=None,
+) -> list[dict]:
+    if not segments:
+        return []
+    embedded = _diarize_windows(audio_path, min_speakers, max_speakers, progress)
+    turns = _merge_turns(embedded)
+    return _map_segments_to_speakers(segments, turns)

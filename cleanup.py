@@ -3,9 +3,10 @@
 
 Retention is per recording source: a ``config.RecordingSource`` carries its
 own ``trash_after_days`` (``None`` disables recycling for that source), while
-legacy plain ``Path`` sources keep the seven-day default (``AGE``).  Each
-recording is compared against its own source's cutoff, and that same cutoff
-is revalidated natively by the Windows recycle step.
+legacy plain ``Path`` sources have no configured policy and therefore get
+``DEFAULT_RETENTION_DAYS`` (``None``: recycling disabled, strictly opt-in).
+Each recording is compared against its own source's cutoff, and that same
+cutoff is revalidated natively by the Windows recycle step.
 """
 
 from __future__ import annotations
@@ -34,8 +35,9 @@ from windows_trash import delete_windows_file, recycle_recording
 
 LOG = logging.getLogger("recordings.cleanup")
 AGE = timedelta(days=7)
-#: Retention in days for legacy ``Path`` sources without a configured policy.
-DEFAULT_RETENTION_DAYS = AGE / timedelta(days=1)
+#: Retention for legacy ``Path`` sources without a configured policy:
+#: ``None`` disables recycling — deletion of recordings is strictly opt-in.
+DEFAULT_RETENTION_DAYS = None
 HASH = re.compile(r"[0-9a-fA-F]{64}")
 
 
@@ -54,7 +56,8 @@ def retention_cutoff(now: datetime, days: float) -> datetime:
 def source_policies(sources: list[Path | RecordingSource]) -> dict[Path, RecordingSource]:
     """Normalize sources to per-folder retention policies keyed by absolute path.
 
-    Legacy ``Path`` entries keep the seven-day default.  When the same folder
+    Legacy ``Path`` entries get ``DEFAULT_RETENTION_DAYS`` (``None``:
+    recycling disabled unless a policy is configured).  When the same folder
     appears more than once, a disabled source wins outright; otherwise the
     longest retention wins, so deduplication can never bypass a policy.
     Paths stay logical (``Path.absolute()``, never ``resolve()``): normalizing

@@ -34,13 +34,15 @@ Rules:
   are rejected with :class:`ConfigError` before anything else happens;
   loading performs no writes.
 - Retention is a safety setting: ``trash_after_days`` must be a positive
-  finite number of days, or ``false``/``'false'``/``'off'`` to disable
-  recycling.  ``true`` is never valid.  The code default is 7 days.
+  finite number of days, or ``false``/``'false'``/``'off'``/null/omitted to
+  disable recycling.  ``true`` is never valid.  Deleting recordings is
+  strictly opt-in: the code default is *disabled* (``None``).
 
 Public API::
 
     ConfigError, RecordingSource, Config, load_config, discover
     TranscribeSettings, KitSettings, SummarySettings,
+    PreprocessingSettings, DiarizationSettings,
     OpenCodeSettings, MonitorSettings, RunSettings
 
 Command line::
@@ -76,11 +78,14 @@ __all__ = [
     "TranscribeSettings",
     "KitSettings",
     "SummarySettings",
+    "PreprocessingSettings",
+    "DiarizationSettings",
     "OpenCodeSettings",
     "MonitorSettings",
     "RunSettings",
     "DEFAULT_BASE_URL",
     "DEFAULT_KIT_MODEL",
+    "DEFAULT_TRANSCRIBE_ENGINE",
     "DEFAULT_SUMMARY_AGENT",
     "DEFAULT_TRASH_AFTER_DAYS",
 ]
@@ -106,11 +111,18 @@ DEFAULT_OPENCODE_WORKDIR = "/tmp/opencode"
 DEFAULT_MONITOR_PORT = 8765
 DEFAULT_NICE = 10
 
+#: Default transcription engine.  KIT KI-Toolbox is the default; the local
+#: faster-whisper engine stays available via ``transcribe.engine: local``.
+DEFAULT_TRANSCRIBE_ENGINE = "kit"
+
 #: Default retention (days) when a source omits ``trash_after_days`` and for
 #: legacy ``TRANSCRIBER_SOURCE`` paths that are not configured in YAML.
-DEFAULT_TRASH_AFTER_DAYS = 7.0
+#: ``None`` disables recycling: deletion of recordings is strictly opt-in.
+DEFAULT_TRASH_AFTER_DAYS = None
 
 _ENGINES = ("local", "kit")
+_PREPROCESSING_MODES = ("off", "adaptive")
+_PREPROCESSING_FILTERS = ("highpass", "denoise", "gain")
 _KEY_FILE_BASENAME = "kit-api-key"
 
 
@@ -136,12 +148,52 @@ class RecordingSource:
     path: Path | None
     trash_after_days: float | None
     discover: str | None = None
+    #: Audio preprocessing overrides for this source (``None`` = inherit the
+    #: global ``preprocessing`` settings).  Partial maps resolve against the
+    #: globals at parse time, so a non-``None`` value is fully resolved.
+    preprocessing: PreprocessingSettings | None = None
+    #: Diarization overrides for this source (``None`` = inherit the global
+    #: ``diarization`` settings).
+    diarization: DiarizationSettings | None = None
+
+
+@dataclass(frozen=True)
+class PreprocessingSettings:
+    """Audio preprocessing policy, validated before any recording is touched.
+
+    ``mode`` is ``adaptive`` (default) or ``off``.  ``filters`` selects the
+    enabled processing steps (subset of ``highpass``, ``denoise``,
+    ``gain``); an *empty* tuple means analyse only / passthrough until the
+    filters are benchmark-validated.  ``mode: off`` always forces empty
+    filters, even when they are inherited from the global settings.
+    """
+
+    mode: str = "adaptive"
+    filters: tuple[str, ...] = ()
+    window_seconds: float = 20.0
+    max_gain_db: float = 6.0
+    max_noise_reduction_db: float = 6.0
+
+
+@dataclass(frozen=True)
+class DiarizationSettings:
+    """Speaker diarization parameters (strictly numerical, no labels).
+
+    ``min_speakers``/``max_speakers`` bound the speaker count the diarizer
+    may infer; ``speaker_profiles`` enables numerical speaker-measurement
+    profiles and ``align_words`` word/speaker alignment.
+    """
+
+    min_speakers: int = 1
+    max_speakers: int = 8
+    speaker_profiles: bool = True
+    align_words: bool = True
 
 
 @dataclass(frozen=True)
 class TranscribeSettings:
     model: str = DEFAULT_TRANSCRIBE_MODEL
-    engine: str = "local"
+    engine: str = DEFAULT_TRANSCRIBE_ENGINE
     language: str = ""  # empty = automatic language detection
     diarization: bool = True
     timestamps: bool = False
@@ -196,6 +248,8 @@ class Config:
     transcribe: TranscribeSettings = TranscribeSettings()
     kit: KitSettings = KitSettings()
     summary: SummarySettings = SummarySettings()
+    preprocessing: PreprocessingSettings = PreprocessingSettings()
+    diarization: DiarizationSettings = DiarizationSettings()
     opencode: OpenCodeSettings = OpenCodeSettings()
     monitor: MonitorSettings = MonitorSettings()
     run: RunSettings = RunSettings()
@@ -275,20 +329,22 @@ class Config:
         environment) this is the configured YAML sources tuple.  With the
         legacy override set, its colon-separated entries replace the list:
         entries whose directory matches a configured source keep that
-        source's retention, new entries get the default retention of 7
-        days.  The legacy override only speaks folders; ``discover``
-        sources are therefore absent from the effective list while it is
-        set.
+        source's retention and audio settings, new entries get the default
+        (recycling disabled) and inherit the global audio settings.  The
+        legacy override only speaks folders; ``discover`` sources are
+        therefore absent from the effective list while it is set.
 
         Matching uses the canonical directory identity (``Path.resolve``),
         so ``./``/``../`` spellings and symlinked aliases of the same
-        directory keep the configured retention instead of accidentally
+        directory keep the configured policy instead of accidentally
         re-enabling recycling for a source configured with
         ``trash_after_days: false``.  When several YAML entries match the
         same directory, the disabled one wins; otherwise the longest
-        retention wins.  The reported ``path`` stays the original logical
-        path (never the resolved symlink target), so callers can vet
-        symlinks themselves; recording *files* are never resolved.
+        retention wins; conflicting audio settings among the matches are a
+        configuration error rather than an arbitrary choice.  The reported
+        ``path`` stays the original logical path (never the resolved
+        symlink target), so callers can vet symlinks themselves; recording
+        *files* are never resolved.
         """
         env = os.environ if environ is None else environ
         legacy = env.get("TRANSCRIBER_SOURCE")
@@ -299,9 +355,17 @@ class Config:
             if not part.strip():
                 continue
             path = _resolve_path_value(part, Path.cwd(), env, where="TRANSCRIBER_SOURCE")
+            retention, preprocessing, diarization = _match_policy(
+                self.sources, path, self.preprocessing, self.diarization
+            )
+            if preprocessing is None:
+                preprocessing = self.preprocessing
+            if diarization is None:
+                diarization = self.diarization
             effective.append(
                 RecordingSource(
-                    path=path, trash_after_days=_match_retention(self.sources, path)
+                    path=path, trash_after_days=retention,
+                    preprocessing=preprocessing, diarization=diarization,
                 )
             )
         return tuple(effective)
@@ -475,6 +539,8 @@ def _finalize(config: Config, config_path: Path) -> Config:
         transcribe=config.transcribe,
         kit=kit,
         summary=config.summary,
+        preprocessing=config.preprocessing,
+        diarization=config.diarization,
         opencode=config.opencode,
         monitor=config.monitor,
         run=config.run,
@@ -534,15 +600,22 @@ def _number_str(value: float | int) -> str:
     return repr(number)
 
 
-def _match_retention(
-    configured: tuple[RecordingSource, ...], path: Path
-) -> float | None:
-    """Retention for a legacy path matched canonically against the YAML list.
+def _match_policy(
+    configured: tuple[RecordingSource, ...], path: Path,
+    global_preprocessing: PreprocessingSettings,
+    global_diarization: DiarizationSettings,
+) -> tuple[float | None, PreprocessingSettings | None, DiarizationSettings | None]:
+    """Policy for a legacy path matched canonically against the YAML list.
 
     Directories are compared by resolved identity, so ``./``/``../`` and
     symlinked aliases of a configured directory match.  Among matching
     entries a disabled one (``None``) wins; otherwise the longest retention
-    wins.  Unmatched paths get the default retention.
+    wins.  Audio settings are compared after resolving each match's
+    ``None`` (unset) against the globals; conflicts among the matches
+    raise :class:`ConfigError` instead of an arbitrary choice.  The
+    returned settings are the configured ones — ``None`` means "inherit
+    the globals" and is resolved by the caller.  Unmatched paths get
+    ``(None, None, None)`` (recycling disabled, globals inherited).
     """
     try:
         identity = path.resolve()
@@ -554,10 +627,37 @@ def _match_retention(
         if source.path is not None and _resolved_identity(source.path) == identity
     ]
     if not matches:
-        return DEFAULT_TRASH_AFTER_DAYS
+        return DEFAULT_TRASH_AFTER_DAYS, None, None
+    preprocessing_set = {
+        source.preprocessing if source.preprocessing is not None
+        else global_preprocessing
+        for source in matches
+    }
+    diarization_set = {
+        source.diarization if source.diarization is not None
+        else global_diarization
+        for source in matches
+    }
+    if len(preprocessing_set) > 1:
+        raise ConfigError(
+            f"conflicting preprocessing settings among configured sources "
+            f"matching {path}: {sorted(map(repr, preprocessing_set))}"
+        )
+    if len(diarization_set) > 1:
+        raise ConfigError(
+            f"conflicting diarization settings among configured sources "
+            f"matching {path}: {sorted(map(repr, diarization_set))}"
+        )
+    # All matches agree; report the first match's own value (None stays
+    # None so the caller resolves it against the globals).
+    first = matches[0]
     if any(source.trash_after_days is None for source in matches):
-        return None
-    return max(source.trash_after_days for source in matches)  # type: ignore[type-var]
+        return None, first.preprocessing, first.diarization
+    return (
+        max(source.trash_after_days for source in matches),  # type: ignore[type-var]
+        first.preprocessing,
+        first.diarization,
+    )
 
 
 def _resolved_identity(path: Path) -> Path:
@@ -778,13 +878,125 @@ def _require_mapping(value: Any, where: str) -> Mapping[str, Any]:
 _TOP_KEYS = frozenset(
     {
         "sources", "vault_dir", "transcripts_dir", "timezone", "status_file",
-        "transcribe", "kit", "summary", "opencode", "monitor", "run",
+        "transcribe", "kit", "summary", "preprocessing", "diarization",
+        "opencode", "monitor", "run",
     }
 )
 
 
+def _parse_preprocessing_section(
+    data: Mapping[str, Any], base: PreprocessingSettings, where: str
+) -> PreprocessingSettings:
+    """Parse a ``preprocessing`` mapping, inheriting omitted keys from ``base``.
+
+    ``base`` is the global section when parsing a source's partial
+    override, the dataclass defaults at top level.  ``mode: off`` forces
+    empty filters even when inherited ones would apply.
+    """
+    section = _require_mapping(data, where)
+    _check_keys(
+        section,
+        frozenset({"mode", "filters", "window_seconds", "max_gain_db",
+                   "max_noise_reduction_db"}),
+        where,
+    )
+    mode_value = section.get("mode")
+    if isinstance(mode_value, bool):
+        # YAML 1.1 spells `off`/`on` as booleans; accept them like retention.
+        if mode_value:
+            raise ConfigError(
+                f"{where}.mode: true is not a valid mode; "
+                f"use 'adaptive' or 'off'"
+            )
+        mode = "off"
+    else:
+        mode = _get_nonempty_str(section, "mode", where, base.mode).strip().lower()
+        if mode not in _PREPROCESSING_MODES:
+            raise ConfigError(
+                f"{where}.mode: must be one of {', '.join(_PREPROCESSING_MODES)} "
+                f"(got {mode!r})"
+            )
+    filters = base.filters
+    if "filters" in section and section["filters"] is not None:
+        raw = section["filters"]
+        if not isinstance(raw, list):
+            raise ConfigError(
+                f"{where}.filters: must be a YAML list (got {raw!r})")
+        seen: list[str] = []
+        for index, item in enumerate(raw, 1):
+            if not isinstance(item, str):
+                raise ConfigError(
+                    f"{where}.filters[{index}]: must be a string (got {item!r})")
+            name = item.strip().lower()
+            if name not in _PREPROCESSING_FILTERS:
+                raise ConfigError(
+                    f"{where}.filters[{index}]: must be one of "
+                    f"{', '.join(_PREPROCESSING_FILTERS)} (got {item!r})")
+            if name in seen:
+                raise ConfigError(
+                    f"{where}.filters[{index}]: duplicate filter {name!r}")
+            seen.append(name)
+        filters = tuple(seen)  # a source's list replaces the inherited one
+    window_seconds = _get_number(section, "window_seconds", where,
+                                 base.window_seconds)
+    if not 5.0 <= window_seconds <= 120.0:
+        raise ConfigError(
+            f"{where}.window_seconds: must be between 5 and 120 "
+            f"(got {window_seconds!r})")
+    max_gain_db = _get_number(section, "max_gain_db", where, base.max_gain_db)
+    if not 0.0 <= max_gain_db <= 12.0:
+        raise ConfigError(
+            f"{where}.max_gain_db: must be between 0 and 12 "
+            f"(got {max_gain_db!r})")
+    max_noise_reduction_db = _get_number(
+        section, "max_noise_reduction_db", where, base.max_noise_reduction_db)
+    if not 0.0 <= max_noise_reduction_db <= 12.0:
+        raise ConfigError(
+            f"{where}.max_noise_reduction_db: must be between 0 and 12 "
+            f"(got {max_noise_reduction_db!r})")
+    if mode == "off":
+        filters = ()  # off means no processing, even inherited filters
+    return PreprocessingSettings(
+        mode=mode,
+        filters=filters,
+        window_seconds=window_seconds,
+        max_gain_db=max_gain_db,
+        max_noise_reduction_db=max_noise_reduction_db,
+    )
+
+
+def _parse_diarization_section(
+    data: Mapping[str, Any], base: DiarizationSettings, where: str
+) -> DiarizationSettings:
+    """Parse a ``diarization`` mapping, inheriting omitted keys from ``base``."""
+    section = _require_mapping(data, where)
+    _check_keys(
+        section,
+        frozenset({"min_speakers", "max_speakers", "speaker_profiles",
+                   "align_words"}),
+        where,
+    )
+    min_speakers = _get_int(section, "min_speakers", where, base.min_speakers,
+                            minimum=1, maximum=16)
+    max_speakers = _get_int(section, "max_speakers", where, base.max_speakers,
+                            minimum=1, maximum=16)
+    if min_speakers > max_speakers:
+        raise ConfigError(
+            f"{where}: min_speakers ({min_speakers}) must not exceed "
+            f"max_speakers ({max_speakers})")
+    return DiarizationSettings(
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+        speaker_profiles=_get_bool(section, "speaker_profiles", where,
+                                   base.speaker_profiles),
+        align_words=_get_bool(section, "align_words", where, base.align_words),
+    )
+
+
 def _parse_sources(
-    data: Mapping[str, Any], config_dir: Path, env: Mapping[str, str], where: str
+    data: Mapping[str, Any], config_dir: Path, env: Mapping[str, str], where: str,
+    global_preprocessing: PreprocessingSettings,
+    global_diarization: DiarizationSettings,
 ) -> tuple[RecordingSource, ...]:
     if "sources" not in data or data["sources"] is None:
         return ()
@@ -795,7 +1007,8 @@ def _parse_sources(
     for index, item in enumerate(raw, 1):
         item_where = f"{where}[{index}]"
         item = _require_mapping(item, item_where)
-        _check_keys(item, frozenset({"path", "trash_after_days", "discover"}),
+        _check_keys(item, frozenset({"path", "trash_after_days", "discover",
+                                     "preprocessing", "diarization"}),
                     item_where)
         has_path, has_discover = "path" in item, "discover" in item
         if has_path == has_discover:
@@ -805,6 +1018,18 @@ def _parse_sources(
         if "trash_after_days" in item and item["trash_after_days"] is not None:
             retention = _parse_retention(item["trash_after_days"],
                                          f"{item_where}.trash_after_days")
+        # Per-source audio settings: partial maps inherit the global values;
+        # an omitted or null key means "inherit everything" (stored as None).
+        preprocessing: PreprocessingSettings | None = None
+        if item.get("preprocessing") is not None:
+            preprocessing = _parse_preprocessing_section(
+                item["preprocessing"], global_preprocessing,
+                f"{item_where}.preprocessing")
+        diarization: DiarizationSettings | None = None
+        if item.get("diarization") is not None:
+            diarization = _parse_diarization_section(
+                item["diarization"], global_diarization,
+                f"{item_where}.diarization")
         if has_discover:
             from recorder import DISCOVER_KIND
             kind = _get_nonempty_str(item, "discover", f"{item_where}.discover",
@@ -814,11 +1039,15 @@ def _parse_sources(
                     f"{item_where}: unknown discovery kind {kind!r} "
                     f"(only {DISCOVER_KIND!r} is supported)")
             sources.append(RecordingSource(path=None, trash_after_days=retention,
-                                           discover=kind))
+                                           discover=kind,
+                                           preprocessing=preprocessing,
+                                           diarization=diarization))
             continue
         path = _resolve_path_value(item["path"], config_dir, env,
                                    where=f"{item_where}.path")
-        sources.append(RecordingSource(path=path, trash_after_days=retention))
+        sources.append(RecordingSource(path=path, trash_after_days=retention,
+                                       preprocessing=preprocessing,
+                                       diarization=diarization))
     return tuple(sources)
 
 
@@ -831,7 +1060,9 @@ def _parse_transcribe(
     )
     return TranscribeSettings(
         model=_get_nonempty_str(section, "model", where, DEFAULT_TRANSCRIBE_MODEL),
-        engine=_validate_engine(_get_str(section, "engine", where, "local"), f"{where}.engine"),
+        engine=_validate_engine(
+            _get_str(section, "engine", where, DEFAULT_TRANSCRIBE_ENGINE),
+            f"{where}.engine"),
         # An empty language is meaningful: it means automatic detection.
         language=_get_str(section, "language", where, "", allow_empty=True),
         diarization=_get_bool(section, "diarization", where, True),
@@ -938,9 +1169,16 @@ def _build_config(
     config_dir = config_path.parent
     timezone = _get_str(data, "timezone", str(config_path), DEFAULT_TIMEZONE, allow_empty=False)
     _validate_timezone(timezone, f"{config_path}.timezone")
+    global_preprocessing = _parse_preprocessing_section(
+        data.get("preprocessing"), PreprocessingSettings(),
+        f"{config_path}.preprocessing")
+    global_diarization = _parse_diarization_section(
+        data.get("diarization"), DiarizationSettings(),
+        f"{config_path}.diarization")
     config = Config(
         path=config_path,
-        sources=_parse_sources(data, config_dir, env, f"{config_path}.sources"),
+        sources=_parse_sources(data, config_dir, env, f"{config_path}.sources",
+                               global_preprocessing, global_diarization),
         vault_dir=_optional_path(data, "vault_dir", config_dir, env, str(config_path)),
         transcripts_dir=_optional_path(data, "transcripts_dir", config_dir, env, str(config_path)),
         timezone=timezone,
@@ -948,6 +1186,8 @@ def _build_config(
         transcribe=_parse_transcribe(data, env, f"{config_path}.transcribe"),
         kit=_parse_kit(data, config_dir, env, f"{config_path}.kit"),
         summary=_parse_summary(data, env, f"{config_path}.summary"),
+        preprocessing=global_preprocessing,
+        diarization=global_diarization,
         opencode=_parse_opencode(data, config_dir, env, f"{config_path}.opencode"),
         monitor=_parse_monitor(data, f"{config_path}.monitor"),
         run=_parse_run(data, config_dir, env, f"{config_path}.run"),

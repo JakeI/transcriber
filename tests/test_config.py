@@ -17,6 +17,8 @@ from pathlib import Path
 from config import (
     Config,
     ConfigError,
+    DiarizationSettings,
+    PreprocessingSettings,
     RecordingSource,
     configured_environment,
     default_config_path,
@@ -147,9 +149,17 @@ class TestGenericDefaults(ConfigTestBase):
 
     def test_transcribe_defaults(self) -> None:
         t = self.config.transcribe
-        self.assertEqual((t.model, t.engine, t.language), ("small", "local", ""))
+        self.assertEqual((t.model, t.engine, t.language), ("small", "kit", ""))
         self.assertTrue(t.diarization)
         self.assertFalse(t.timestamps)
+
+    def test_preprocessing_and_diarization_defaults(self) -> None:
+        self.assertEqual(
+            self.config.preprocessing,
+            PreprocessingSettings("adaptive", (), 20.0, 6.0, 6.0))
+        self.assertEqual(
+            self.config.diarization,
+            DiarizationSettings(1, 8, True, True))
 
     def test_kit_defaults(self) -> None:
         k = self.config.kit
@@ -182,7 +192,7 @@ class TestGenericDefaults(ConfigTestBase):
         expected = {
             "TRANSCRIBER_TZ": "Europe/Berlin",
             "TRANSCRIBER_MODEL": "small",
-            "TRANSCRIBER_ENGINE": "local",
+            "TRANSCRIBER_ENGINE": "kit",
             "TRANSCRIBER_LANGUAGE": "",
             "TRANSCRIBER_DIARIZATION": "1",
             "TRANSCRIBER_TIMESTAMPS": "0",
@@ -369,9 +379,13 @@ class TestYamlValidation(ConfigTestBase):
             "must be a positive number of days",
         )
 
-    def test_retention_null_means_default(self) -> None:
+    def test_retention_null_means_disabled(self) -> None:
         config = self.config("sources:\n  - path: /a\n    trash_after_days:\n")
-        self.assertEqual(config.sources[0].trash_after_days, 7.0)
+        self.assertIsNone(config.sources[0].trash_after_days)
+
+    def test_retention_omitted_means_disabled(self) -> None:
+        config = self.config("sources:\n  - path: /a\n")
+        self.assertIsNone(config.sources[0].trash_after_days)
 
     # -- summary agent / model ---------------------------------------------
 
@@ -511,7 +525,7 @@ class TestSourcesAndRetention(ConfigTestBase):
         by_path = {str(source.path): source for source in self.config.sources}
         self.assertEqual(by_path["/src/a"].trash_after_days, 14.0)
         self.assertIsNone(by_path["/src/b"].trash_after_days)  # false -> disabled
-        self.assertEqual(by_path["/src/c"].trash_after_days, 7.0)  # default
+        self.assertIsNone(by_path["/src/c"].trash_after_days)  # omitted -> disabled
         self.assertIsNone(by_path["/src/d"].trash_after_days)  # 'off' -> disabled
 
     def test_sources_is_a_tuple(self) -> None:
@@ -521,13 +535,17 @@ class TestSourcesAndRetention(ConfigTestBase):
         self.assertEqual(self.config.recording_sources({}), self.config.sources)
         self.assertEqual(self.config.recording_sources(), self.config.sources)
 
-    def test_legacy_override_new_paths_get_default_retention(self) -> None:
+    def test_legacy_override_new_paths_are_disabled_by_default(self) -> None:
         sources = self.config.recording_sources(
             {"TRANSCRIBER_SOURCE": "/src/extra"}
         )
+        # Unmatched legacy paths: recycling disabled (opt-in), global audio
+        # settings inherited.
         self.assertEqual(
             sources,
-            (RecordingSource(path=Path("/src/extra"), trash_after_days=7.0),),
+            (RecordingSource(path=Path("/src/extra"), trash_after_days=None,
+                             preprocessing=self.config.preprocessing,
+                             diarization=self.config.diarization),),
         )
 
     def test_legacy_override_matching_path_preserves_yaml_retention(self) -> None:
@@ -536,7 +554,7 @@ class TestSourcesAndRetention(ConfigTestBase):
         )
         self.assertEqual(sources[0].path, Path("/src/a"))
         self.assertEqual(sources[0].trash_after_days, 14.0)
-        self.assertEqual(sources[1].trash_after_days, 7.0)
+        self.assertIsNone(sources[1].trash_after_days)
 
     def test_legacy_override_preserves_disabled_retention(self) -> None:
         sources = self.config.recording_sources({"TRANSCRIBER_SOURCE": "/src/b"})
@@ -604,8 +622,12 @@ class TestSourcesAndRetention(ConfigTestBase):
             sources,
             (
                 RecordingSource(path=self.home / "src" / "home",
-                                trash_after_days=7.0),
-                RecordingSource(path=Path("/src/a"), trash_after_days=14.0),
+                                trash_after_days=None,
+                                preprocessing=self.config.preprocessing,
+                                diarization=self.config.diarization),
+                RecordingSource(path=Path("/src/a"), trash_after_days=14.0,
+                                preprocessing=self.config.preprocessing,
+                                diarization=self.config.diarization),
             ),
         )
 

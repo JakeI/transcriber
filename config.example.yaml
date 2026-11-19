@@ -17,9 +17,11 @@
 # ---------------------------------------------------------------------------
 # Recording sources and retention (safety-relevant)
 # ---------------------------------------------------------------------------
-# trash_after_days is a positive number of days, or false/'off' to disable
-# recycling for that source.  true is invalid.  A source that omits
-# trash_after_days uses the built-in default of 7 days.
+# Deleting recordings is strictly opt-in.  trash_after_days is a positive
+# number of days, or false/'off' (or omitted/null) to disable recycling for
+# that source.  true is invalid.  Omitting trash_after_days DISABLES
+# recycling; only sources with an explicit positive retention are ever
+# recycled.
 #
 # sources:
 #   - path: /path/to/recordings
@@ -29,7 +31,28 @@
 #   - path: $XDG_MUSIC_DIR/recordings  # $VAR and ~ are expanded
 #   - discover: voice-recorder         # USB voice recorder: found by its
 #     trash_after_days: 7              # RECORD folder signature, not by a
-#                                      # drive letter; see docs/wav-proposal.md
+#                                      # drive letter
+#
+# Audio preprocessing is global; a source may override it partially and
+# inherits the global values for keys it omits.  mode 'off' forces no
+# processing at all, even inherited filters.  With no filters configured,
+# 'adaptive' mode only analyses the audio (passthrough) until the filter
+# chain is benchmark-validated.  There are no manual speaker labels: any
+# speaker profiles are strictly numerical measurements.
+#
+# preprocessing:
+#   mode: adaptive                     # 'adaptive' or 'off'
+#   filters: []                        # subset of [highpass, denoise, gain];
+#                                      # empty = analyse only / passthrough
+#   window_seconds: 20.0               # analysis window, 5..120
+#   max_gain_db: 6.0                   # gain cap, 0..12
+#   max_noise_reduction_db: 6.0        # noise-reduction cap, 0..12
+#
+# diarization:
+#   min_speakers: 1                    # 1..16
+#   max_speakers: 8                    # 1..16, >= min_speakers
+#   speaker_profiles: true             # numerical speaker measurements only
+#   align_words: true
 
 # ---------------------------------------------------------------------------
 # Locations (defaults below are unset; the pipeline requires them)
@@ -43,8 +66,8 @@
 # Transcription
 # ---------------------------------------------------------------------------
 # transcribe:
-#   model: small        # faster-whisper model size
-#   engine: local       # 'local' (faster-whisper) or 'kit' (KI-Toolbox API)
+#   model: small        # faster-whisper model size (engine: local, alignment)
+#   engine: kit         # 'kit' (KI-Toolbox API, default) or 'local'
 #   language: ""        # empty = automatic language detection
 #   diarization: true
 #   timestamps: false

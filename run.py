@@ -121,7 +121,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     transcriber.add_argument("--engine", choices=("local", "kit"),
                              help="override TRANSCRIBER_ENGINE")
     transcriber.add_argument("--no-diarization", action="store_true",
-                             help="skip speaker diarization for this run")
+                              help="skip speaker diarization for this run")
+    transcriber.add_argument("--speakers", type=positive_int,
+                              choices=range(1, 17), metavar="N",
+                              help="known speaker count for this run (1–16)")
     transcriber.add_argument("--language", help="override TRANSCRIBER_LANGUAGE")
     transcriber.add_argument("--tz", help="override TRANSCRIBER_TZ")
     transcriber.add_argument("--timestamps", action="store_true",
@@ -411,9 +414,9 @@ def _main(args: argparse.Namespace) -> int:
         common = mode + (["--dry-run"] if args.dry_run else [])
         if args.step in ("all", "transcribe"):
             options = common.copy()
-            for name in ("model", "engine", "language", "tz"):
+            for name in ("model", "engine", "language", "tz", "speakers"):
                 if getattr(args, name) is not None:
-                    options += [f"--{name}", getattr(args, name)]
+                    options += [f"--{name}", str(getattr(args, name))]
             for name in ("timestamps", "force"):
                 if getattr(args, name):
                     options.append(f"--{name}")
@@ -580,7 +583,7 @@ def _main(args: argparse.Namespace) -> int:
         try:
             if not args.dry_run:
                 status.update({"run": {
-                    "engine": args.engine or env.get("TRANSCRIBER_ENGINE", "local"),
+                    "engine": args.engine or env.get("TRANSCRIBER_ENGINE", "kit"),
                     "transcription_model": args.model or env.get("TRANSCRIBER_MODEL"),
                     "summary_model": env.get("SUMMARY_MODEL"),
                     "nice": args.nice or None,

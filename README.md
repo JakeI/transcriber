@@ -3,11 +3,10 @@
 A small pipeline that turns audio recordings into Obsidian notes:
 
 - **`transcriber.py`** — transcribes recordings made with the standard
-  Windows Sound Recorder app, StreamTap and a USB digital voice recorder)
-  into markdown
-  transcript notes in the vault. The default engine is local Whisper
-  ([faster-whisper]); `--engine kit` can instead use the KIT KI-Toolbox
-  hosted API. Speaker diarization ("who spoke when") runs automatically
+  Windows Sound Recorder app, StreamTap and a USB digital voice recorder
+  into markdown transcript notes in the vault. The default engine is the
+  KIT KI-Toolbox hosted API; `--engine local` selects local Whisper
+  ([faster-whisper]). Speaker diarization ("who spoke when") runs automatically
   on both engines.
 - **`summarizer.py`** — generates AI meeting summaries by running a
   restricted `opencode` agent inside the vault (self-hosted KIT
@@ -48,11 +47,12 @@ the launcher.
 
 First-run downloads (cached afterwards):
 
-- the selected Whisper model into `~/.cache/huggingface` (local engine),
+- the selected Whisper model into `~/.cache/huggingface` (local engine or
+  local word alignment of KIT text),
 - the resemblyzer speaker-embedding weights from a GitHub release
   (diarization).
 
-### KIT API key (only needed for `--engine kit`)
+### KIT API key (needed for the default engine)
 
 The KIT KI-Toolbox transcription key lives in a separate file (single
 line, `chmod 600`), by default `kit-api-key` in the transcriber user-config
@@ -112,7 +112,7 @@ held until an entire step finishes.
 | `--monitor-port N` | First port for the monitoring website (default `TRANSCRIBER_MONITOR_PORT` or 8765) |
 
 The runner also accepts the transcription options below (`--model`,
-`--engine`, `--no-diarization`, `--language`, `--tz`, `--timestamps`,
+`--engine`, `--no-diarization`, `--speakers`, `--language`, `--tz`, `--timestamps`,
 `--force`) and forwards them only to the transcriber. `--dry-run` reports
 current filesystem work; it cannot predict summaries for transcripts that
 have not been created yet.
@@ -211,10 +211,10 @@ monitor:
 
 Recording sources are a YAML list, not a colon-separated string. Scanning
 remains nonrecursive. `trash_after_days` accepts positive finite numbers
-(including fractions), `false`, or `off`; omitted retention preserves the
-seven-day default. Disabled sources are still transcribed, but never
-recycled. New locations selected through the legacy environment variable
-use the seven-day default; matching configured locations keep their policy.
+(including fractions), `false`, or `off`; omitted or empty/null retention
+means **off**. Disabled sources are still transcribed, but never recycled or
+deleted. New locations selected through the legacy environment variable also
+default to off; matching configured locations keep their explicit policy.
 For duplicate locations, disabled recycling wins; otherwise the longest
 retention wins. All other cleanup safeguards remain mandatory.
 
@@ -252,9 +252,8 @@ connected, the source is skipped for that run.
 - The legacy `TRANSCRIBER_SOURCE` override only speaks folders, so the
   recorder source is inactive while that variable is set.
 
-See [`docs/wav-proposal.md`](docs/wav-proposal.md) for potential
-improvements specific to this WAV source (model size, VAD, noise
-reduction, diarization).
+Adaptive preprocessing and local word alignment apply to this source too;
+see [Audio preprocessing](#audio-preprocessing).
 
 Existing environment overrides remain supported:
 
@@ -266,7 +265,7 @@ Existing environment overrides remain supported:
 | `TRANSCRIBER_MODEL`    | whisper model size (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `TRANSCRIBER_TZ`       | IANA time zone for timestamps (generic default `UTC`)          |
 | `TRANSCRIBER_LANGUAGE` | optional forced language code (empty = auto-detect)            |
-| `TRANSCRIBER_ENGINE`   | transcription engine: `local` (default) or `kit`               |
+| `TRANSCRIBER_ENGINE`   | transcription engine: `kit` (default) or `local`               |
 | `TRANSCRIBER_DIARIZATION` | `0` skips speaker diarization (default on)                  |
 | `SUMMARY_MODEL`        | OpenCode model for summaries (required; personal config uses `kit/alias.medium-local`) |
 | `SUMMARY_TIMEOUT`      | per-summary OpenCode timeout in seconds (default `900`)        |
@@ -309,23 +308,77 @@ markers or persistent silence cache are created.
 
 | Engine | How it works | Notes |
 | --- | --- | --- |
-| `local` (default) | faster-whisper runs on this machine's CPU | private, free; quality scales with `TRANSCRIBER_MODEL` |
-| `kit` | audio is uploaded to the KIT KI-Toolbox transcription API | faster for long files; requires the [API key](#kit-api-key-only-needed-for---engine-kit); the server picks the model |
+| `kit` (default) | audio is uploaded to the KIT KI-Toolbox transcription API | requires the [API key](#kit-api-key-needed-for-the-default-engine); the server picks the model |
+| `local` | faster-whisper runs on this machine's CPU | private, free; quality scales with `TRANSCRIBER_MODEL` |
 
 Either way the pipeline applies local [speaker diarization](#speaker-diarization)
 afterwards, so transcripts look the same from both engines. The engine used
 is recorded per note in the `speech_model` field (e.g. `local/small` or
 `kit/whisper-1`).
 
-KIT timing caveat: the KI-Toolbox endpoint returns only the plain transcript
-text — no segments, timestamps or language (it also rejects WAV uploads; use
-MP3/M4A). The transcriber therefore reconstructs timing locally: the text is
-distributed over the speech regions found by the local VAD, proportional to
-each region's speech duration and snapped to sentence boundaries. Paragraphs
-and speaker labels work as usual, but the per-paragraph times are
-**approximate** — they show roughly where in the recording something was
-said, not exactly. The local engine should be preferred when exact times
-matter.
+The native KIT endpoint supplies plain text without usable word timestamps
+or language. `stable-ts-whisperless` aligns that existing text locally using
+the cached faster-whisper model; it does **not** replace KIT's words with a
+smaller model's transcription. If needed, the local model first detects the
+audio language. The local engine requests word timestamps directly.
+
+Alignment takes additional CPU time and remains an estimate, not ground truth.
+Missing or invalid word times are explicitly marked uncertain. If alignment
+fails, the full text is retained without fabricated timing or speaker labels.
+The previous proportional distribution over VAD regions is no longer used
+for speaker attribution. The `whisper-1` alias does not establish the exact
+server-side model size; KIT controls that deployment.
+
+## Audio preprocessing
+
+Preprocessing is adaptive and length-preserving, never an unconditional
+filter chain. Analysis examines overlapping sections and channels. Clean or
+uncertain sections pass through; clipping is reported rather than "repaired".
+Candidate filters are conservative high-pass filtering for measured rumble,
+noise suppression with a reliable noise estimate, and bounded gain.
+Transitions are smoothed. Originals, original hashes, durations and channel
+counts are preserved, and temporary prepared audio is removed after use.
+Diarization and speaker measurements use the original audio.
+
+```yaml
+preprocessing:
+  mode: adaptive              # off skips analysis as well
+  filters: []                 # analyse only; no unvalidated filters enabled
+  window_seconds: 20
+  max_gain_db: 6
+  max_noise_reduction_db: 6
+diarization:
+  min_speakers: 1
+  max_speakers: 8
+  align_words: true
+  speaker_profiles: true
+sources:
+  - discover: voice-recorder
+    # Source mappings inherit globals; only supplied fields are overridden.
+    preprocessing:
+      window_seconds: 15
+    # Omitted trash_after_days: no deletion.
+```
+
+An explicit allowlist such as `filters: [highpass]` permits that candidate
+only when analysis supports it. It does not force filtering of every section.
+Do not enable filters simply because the recording is a WAV. Different
+microphones and noise conditions need separate validation.
+
+For reproducible paired evaluation, create a JSON manifest containing
+`id`, `path`, `language`, and optionally a human-checked `reference` for each
+clip (an optional `filters` list isolates one candidate), then run:
+
+```sh
+uv run python audio_benchmark.py clips.json --output /tmp/opencode/audio-results.json
+```
+
+Both conditions use the same ASR engine and options; an unchanged candidate
+reuses the baseline result instead of pretending to be a second measurement.
+With references, the report includes exact WER/CER and flags regressions.
+Without references it reports text differences, **not** accuracy improvement.
+ASR confidence scores cannot establish that filtering helped. Neither a small
+benchmark nor waveform safeguards guarantee no regression on arbitrary speech.
 
 ## Speaker diarization
 
@@ -334,11 +387,12 @@ only freely downloadable components (no Hugging Face token, no gated
 models):
 
 1. silero VAD (bundled with faster-whisper) finds the speech regions,
-2. [resemblyzer](https://github.com/resemble-ai/resemblyzer) embeds each
-   speech window (pretrained weights download once from a GitHub release),
+2. [resemblyzer](https://github.com/resemble-ai/resemblyzer) embeds short
+   speech windows throughout the recording (pretrained weights download once),
 3. average-linkage clustering with a 0.68 cosine-similarity threshold picks
    the speakers,
-4. each transcript segment gets the speaker with the largest time overlap.
+4. aligned words are associated with speaker turns, rather than giving an
+   entire multi-speaker VAD region the label of one embedding window.
 
 Speaker changes start a new paragraph with a bold `**Speaker N:**` label, and
 each speaker paragraph is prefixed with its `[H:MM:SS-H:MM:SS]` time range so
@@ -348,6 +402,19 @@ of speakers is recorded as `participants` in the frontmatter (only when
 diarization actually succeeded — it fails gracefully to unlabeled transcript
 otherwise). Skip it for a run with `--no-diarization` or
 `TRANSCRIBER_DIARIZATION=0`.
+
+Use `--speakers 4` when the participant count is known for one run. Global
+and per-source `diarization.min_speakers`/`max_speakers` provide optional bounds;
+do not permanently force four speakers merely because one meeting had four.
+Overlapping speech, very short interjections and faint distant voices can
+remain ambiguous. Unknown spans are not evidence of an additional person.
+
+The transcript's **Speaker measurements** table contains numeric pitch
+statistics, voiced fraction, sampled duration and speaking rate where enough
+reliable speech exists. It contains no inferred gender/age, manually supplied
+labels, or persistent speaker identity. Set `diarization.speaker_profiles:
+false` to skip measurements. Processing/timing metadata stays flat so the
+original-recording verification and cleanup checks remain compatible.
 
 (Importing resemblyzer pulls in `webrtcvad`, which emits a harmless
 `pkg_resources is deprecated` warning from setuptools; the transcriber
@@ -887,6 +954,10 @@ Practical options for this workflow, roughly from least to most intrusive:
 | `run.sh`         | single entry point; bootstraps PATH and uv          |
 | `config.py`      | validated user-config YAML and legacy env overrides |
 | `audio_check.py` | streaming empty/digital-silence preflight            |
+| `audio_preprocess.py` | adaptive section/channel analysis and scratch audio |
+| `audio_benchmark.py` | paired raw/prepared ASR and reference WER/CER |
+| `word_alignment.py` | preserves KIT text while estimating word times |
+| `speaker_profiles.py` | numeric per-speaker acoustic measurements |
 | `summary_validation.py` | shared summary syntax checks and stdin CLI    |
 | `summary_checker.py`, `summary_plugin/` | read-only OpenCode checker tool |
 | `run.py`         | CLI, step selection, streaming output, optional log file |

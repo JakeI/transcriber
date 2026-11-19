@@ -15,9 +15,9 @@ Configuration comes from the user-config YAML; legacy environment overrides:
 - TRANSCRIBER_MODEL    whisper model size (tiny, base, small, medium, large-v3)
 - TRANSCRIBER_TZ       IANA time zone for timestamps
 - TRANSCRIBER_LANGUAGE optional forced language code (de, en, ...)
-- TRANSCRIBER_ENGINE  transcription engine: local (faster-whisper, default)
-                      or kit (KIT KI-Toolbox hosted API, key in
-                      the configured kit.api_key_file)
+- TRANSCRIBER_ENGINE  transcription engine: kit (KIT KI-Toolbox API, default;
+                      key in the configured kit.api_key_file)
+                      or local (faster-whisper)
 - TRANSCRIBER_DIARIZATION  set to 0 to skip speaker diarization (default on)
 
 Timestamps: the embedded media `creation_time` is the moment the recording
@@ -37,13 +37,14 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -467,7 +468,9 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
     buffer: list[str] = []
     last_end = 0.0
     last_speaker: str | None = None
-    paragraph: dict = {"start": None, "end": None, "speaker": None}
+    has_speakers = any(seg.get("speaker") for seg in segments)
+    paragraph: dict = {"start": None, "end": None, "speaker": None,
+                       "timing_unreliable": False}
 
     def flush() -> None:
         if not buffer:
@@ -476,7 +479,9 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
         if text:
             start = paragraph["start"]
             end = paragraph["end"]
-            if timestamps and start is not None:
+            if paragraph["timing_unreliable"]:
+                prefix = ""
+            elif timestamps and start is not None:
                 prefix = f"[{format_duration(start)}] "
             elif paragraph["speaker"] and start is not None:
                 prefix = (f"[{format_duration(start)}-{format_duration(end)}] "
@@ -486,15 +491,17 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
             parts.append(prefix + text)
         buffer.clear()
         paragraph["start"] = paragraph["end"] = paragraph["speaker"] = None
+        paragraph["timing_unreliable"] = False
 
     for count, seg in enumerate(segments, 1):
-        speaker = seg.get("speaker")
+        speaker = seg.get("speaker") or ("Unknown speaker" if has_speakers else None)
         if buffer and (seg["start"] - last_end > PARAGRAPH_GAP
                        or (speaker and speaker != last_speaker)):
             flush()
         if paragraph["start"] is None:
             paragraph["start"] = seg["start"]
         paragraph["end"] = seg["end"]
+        paragraph["timing_unreliable"] |= bool(seg.get("timing_unreliable"))
         if speaker:
             paragraph["speaker"] = speaker
         label = f"**{speaker}:** " if speaker and speaker != last_speaker else ""
@@ -508,7 +515,9 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
 
 
 def apply_diarization(path: str, segments: list[dict],
-                      enabled: bool, progress=None) -> tuple[list[dict], int | None]:
+                       enabled: bool, progress=None, *,
+                       min_speakers: int = 1,
+                       max_speakers: int = 8) -> tuple[list[dict], int | None]:
     """Attach speaker labels to segments using the local diarization module.
 
     Returns the segments and the number of identified speakers (None when
@@ -517,14 +526,19 @@ def apply_diarization(path: str, segments: list[dict],
     """
     if not enabled:
         return segments, None
+    if not any(not s.get("timing_unreliable") for s in segments):
+        LOG.warning("No reliable word times; withholding speaker attribution")
+        return segments, None
     try:
         import diarize
     except ImportError as exc:
         LOG.warning("Diarization unavailable: %s", exc)
         return segments, None
     started = time.monotonic()
-    labeled = (diarize.assign_speakers(path, segments, progress=progress)
-               if progress else diarize.assign_speakers(path, segments))
+    options = {"min_speakers": min_speakers, "max_speakers": max_speakers}
+    if progress:
+        options["progress"] = progress
+    labeled = diarize.assign_speakers(path, segments, **options)
     count = diarize.count_speakers(labeled)
     if count:
         LOG.debug("Diarization: %s speaker(s) in %.1fs", count,
@@ -543,7 +557,7 @@ def _split_sentences(text: str) -> list[str]:
 
 def split_text_over_speech(audio_path: str | Path,
                            segments: list[dict]) -> list[dict]:
-    """Distribute plain transcript text over locally detected speech regions.
+    """Legacy approximate partitioning; NOT used for speaker attribution.
 
     The KIT endpoint returns the transcript as one plain-text blob without
     timestamps. To still get paragraphs, time codes and speaker labels, the
@@ -613,15 +627,47 @@ def transcribe(path: Path, model_name: str, language: str | None,
                timestamps: bool, engine: str,
                diarization: bool = True,
                duration: float | None = None,
-               progress=None) -> tuple[str, str, str, int | None]:
+               progress=None, *, preprocessing=None,
+               diarization_settings=None,
+               details: dict | None = None) -> tuple[str, str, str, int | None]:
     """Transcribe an audio file.
 
     Returns (markdown text, detected language, speech model label,
     participant count or None).
     """
-    def report(phase, overall, fraction=None, **details):
+    details = details if details is not None else {}
+    if preprocessing is None:
+        return _transcribe_audio(path, path, model_name, language, timestamps,
+                                 engine, diarization, duration, progress,
+                                 diarization_settings, details)
+
+    from audio_preprocess import prepare_audio
+
+    def preparation_progress(phase, fraction=0, **fields):
         if progress:
-            progress(phase, progress=overall, phase_progress=fraction, **details)
+            progress(phase, progress=.08 * fraction, **fields)
+
+    def recognition_progress(phase, **fields):
+        if progress:
+            fields["progress"] = .08 + .92 * fields.get("progress", 0)
+            progress(phase, **fields)
+
+    with prepare_audio(path, preprocessing, progress=preparation_progress) as prepared:
+        details["preprocessing"] = prepared.report
+        return _transcribe_audio(
+            prepared.path, path, model_name, language, timestamps, engine,
+            diarization, duration, recognition_progress, diarization_settings,
+            details)
+
+
+def _transcribe_audio(path: Path, original_path: Path, model_name: str,
+                      language: str | None, timestamps: bool, engine: str,
+                      diarization: bool, duration: float | None, progress,
+                      diarization_settings, details: dict
+                      ) -> tuple[str, str, str, int | None]:
+    def report(phase, overall, fraction=None, **fields):
+        if progress:
+            progress(phase, progress=overall, phase_progress=fraction, **fields)
 
     if engine == "kit":
         import engine_kit  # deferred: local engine stays independent
@@ -636,12 +682,6 @@ def transcribe(path: Path, model_name: str, language: str | None,
         detected = kit.get("language") or "unknown"
         log(f"  detected language: {detected}")
         label = f"kit/{kit.get('model') or 'unknown'}"
-        # The KIT endpoint returns plain text without timestamps. Split the
-        # text over the locally detected speech regions so paragraphs, time
-        # codes and diarization still work (approximate timing).
-        if len(segments) <= 1:
-            report("reconstructing approximate timing", .78, timing="approximate")
-            segments = split_text_over_speech(str(path), segments)
     else:
         report("loading Whisper model", .02, engine=engine, model=model_name)
         from faster_whisper import WhisperModel  # deferred: slow import
@@ -657,6 +697,7 @@ def transcribe(path: Path, model_name: str, language: str | None,
         raw_segments, info = model.transcribe(
             str(path), language=language, vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 500},
+            word_timestamps=diarization or timestamps,
         )
         detected = info.language or "unknown"
         log(f"  detected language: {detected} "
@@ -665,10 +706,16 @@ def transcribe(path: Path, model_name: str, language: str | None,
         last_report = 0
         audio_duration = duration or getattr(info, "duration", None)
         for seg in raw_segments:
-            segments.append({"start": seg.start, "end": seg.end, "text": seg.text})
+            entry = {"start": seg.start, "end": seg.end, "text": seg.text}
+            if getattr(seg, "words", None):
+                entry["words"] = [
+                    {"word": w.word, "start": w.start, "end": w.end}
+                    for w in seg.words]
+            segments.append(entry)
             if time.monotonic() - last_report >= .5:
                 fraction = min(1, seg.end / audio_duration) if audio_duration else None
-                report("recognizing speech", .05 + .73 * (fraction or 0), fraction,
+                recognition_span = .53 if diarization or timestamps else .73
+                report("recognizing speech", .05 + recognition_span * (fraction or 0), fraction,
                        audio_position_seconds=seg.end, audio_seconds=audio_duration,
                        segments=len(segments))
                 last_report = time.monotonic()
@@ -676,14 +723,45 @@ def transcribe(path: Path, model_name: str, language: str | None,
                   len(segments), time.monotonic() - started)
         label = f"local/{model_name}"
 
-    def diarization_progress(phase, fraction, **details):
-        report(phase, .8 + .17 * fraction, fraction, **details)
+    if diarization or timestamps:
+        from word_alignment import align_transcript, engine_words, untimed_segments
+        if getattr(diarization_settings, "align_words", True):
+            aligned = align_transcript(
+                path, segments, language or detected, model_name=model_name,
+                duration=duration,
+                progress=lambda phase, fraction: report(
+                    phase, .60 + .18 * fraction, fraction))
+            segments = aligned.segments
+            details["timing"] = aligned.report()
+            if detected == "unknown" and aligned.language != "unknown":
+                detected = aligned.language
+        else:
+            words = engine_words(segments, duration)
+            segments = words if words is not None else untimed_segments(segments)
+            details["timing"] = {
+                "method": "engine_words" if words is not None else "disabled",
+                "warnings": [] if words is not None else [
+                    "Word alignment disabled; speaker attribution withheld"]}
+
+    def diarization_progress(phase, fraction, **fields):
+        report(phase, .8 + .17 * fraction, fraction, **fields)
 
     report("diarization" if diarization else "formatting transcript", .8,
            segments=len(segments), detected_language=detected, speech_model=label)
     segments, participants = apply_diarization(
-        str(path), segments, diarization,
-        progress=diarization_progress if progress and diarization else None)
+        str(original_path), segments, diarization,
+        progress=diarization_progress if progress and diarization else None,
+        min_speakers=getattr(diarization_settings, "min_speakers", 1),
+        max_speakers=getattr(diarization_settings, "max_speakers", 8))
+    if participants and getattr(diarization_settings, "speaker_profiles", True):
+        try:
+            from speaker_profiles import measure_speakers
+            report("measuring speaker acoustics", .975)
+            details["speaker_profiles"] = measure_speakers(original_path, segments)
+        except Exception:
+            LOG.warning("Speaker measurements unavailable; transcript retained",
+                        exc_info=VERBOSE)
+    details["segments"] = segments
     report("formatting transcript", .98, speakers=participants)
     return segments_to_markdown(segments, timestamps), detected, label, participants
 
@@ -700,7 +778,9 @@ def build_note(title: str, body: str, src: Path, recorder: str,
                participants: int | None = None,
                recording_sha256: str | None = None,
                recording_size_bytes: int | None = None,
-               recording_duration_seconds: float | None = None) -> str:
+               recording_duration_seconds: float | None = None,
+               speaker_profiles: list[dict] | None = None,
+               processing_info: dict | None = None) -> str:
     day = started.strftime("%Y-%m-%d") if started else None
     lines = [
         "---",
@@ -725,6 +805,20 @@ def build_note(title: str, body: str, src: Path, recorder: str,
         lines.append(f'recording_started_at: "{started.isoformat()}"')
     if ended is not None:
         lines.append(f'recording_ended_at: "{ended.isoformat()}"')
+    processing_info = processing_info or {}
+    timing = processing_info.get("timing", {})
+    if timing.get("method"):
+        lines.append(f'word_timing: {json.dumps(timing["method"])}')
+    preparation = processing_info.get("preprocessing", {})
+    if preparation:
+        state = ("off" if preparation.get("mode") == "off" else
+                 "applied" if preparation.get("output", {}).get("written") else
+                 preparation.get("status", "passthrough"))
+        lines.append(f'audio_preprocessing: {json.dumps(str(state))}')
+        filters = sorted(name for name, count in preparation.get("applied", {}).items()
+                         if count)
+        if filters:
+            lines.append(f'audio_filters: {json.dumps(", ".join(filters))}')
     lines += [
         f"duration: \"{dur_str}\"",
         f"transcribed: {transcribed_str}",
@@ -743,6 +837,42 @@ def build_note(title: str, body: str, src: Path, recorder: str,
         else:
             lines.append(f"Recorded on [[{day}]] at {format_time_of_day(started)}.")
     lines.append("")
+    if timing.get("warnings"):
+        lines.append("> Timing warning: " + " ".join(timing["warnings"]))
+        lines.append("")
+    if speaker_profiles:
+        lines.extend([
+            "## Speaker measurements",
+            "",
+            "Measurements describe sampled audio, not demographic attributes. "
+            "Pitch is reported only for detected voiced frames; speaking rate "
+            "uses the measured speech intervals.",
+            "",
+            "| Speaker | Speech (s) | Sampled (s) | Median pitch (Hz) | "
+            "Pitch P10–P90 (Hz) | Voiced fraction | Words/min |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+
+        def number(value, digits=1):
+            try:
+                return f"{float(value):.{digits}f}" if math.isfinite(float(value)) else "—"
+            except (TypeError, ValueError):
+                return "—"
+
+        for profile in speaker_profiles:
+            pitch_range = "—"
+            if (profile.get("pitch_p10_hz") is not None
+                    and profile.get("pitch_p90_hz") is not None):
+                pitch_range = (number(profile["pitch_p10_hz"]) + "–"
+                               + number(profile["pitch_p90_hz"]))
+            speaker = re.sub(r"[|\r\n]", "", str(profile.get("speaker", "")))
+            lines.append(
+                f"| {speaker} | {number(profile.get('speech_seconds'))} | "
+                f"{number(profile.get('sampled_seconds'))} | "
+                f"{number(profile.get('pitch_median_hz'))} | {pitch_range} | "
+                f"{number(profile.get('voiced_fraction'), 2)} | "
+                f"{number(profile.get('words_per_minute'))} |")
+        lines.extend(["", "## Transcript", ""])
     if body:
         lines.append(body)
         lines.append("")
@@ -793,8 +923,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--timestamps", action="store_true",
                    help="prefix transcript paragraphs with [H:MM:SS] stamps")
     p.add_argument("--no-diarization", action="store_true",
-                   help="skip speaker diarization (otherwise automatic, "
-                        "graceful fallback on failure)")
+                    help="skip speaker diarization (otherwise automatic, "
+                         "graceful fallback on failure)")
+    p.add_argument("--speakers", type=int, choices=range(1, 17), metavar="N",
+                   help="known speaker count for this run only (1–16)")
     p.add_argument("--force", action="store_true",
                    help="re-transcribe recordings that already have a note")
     p.add_argument("--dry-run", action="store_true",
@@ -827,7 +959,7 @@ def _main(args: argparse.Namespace, cfg) -> int:
 
     dest = Path(resolve(None, "TRANSCRIPTS_DIR", required=True))
     model_name = resolve(args.model, "TRANSCRIBER_MODEL", required=True)
-    engine = (resolve(args.engine, "TRANSCRIBER_ENGINE") or "local").lower()
+    engine = (resolve(args.engine, "TRANSCRIBER_ENGINE") or "kit").lower()
     if engine not in ("local", "kit"):
         die(f"unknown transcription engine: {engine} (use local or kit)")
     LOG.debug("Engine: %s", engine)
@@ -850,6 +982,7 @@ def _main(args: argparse.Namespace, cfg) -> int:
     note_sizes = note_sizes_by_source(dest)
 
     recordings: list[tuple[Path, str]] = []
+    recording_sources: dict[Path, object] = {}
     device_copies: set[Path] = set()
     # Names whose existing transcript does not cover the device file's size
     # (e.g. the recorder re-used a file name after a wipe): re-transcribe.
@@ -875,7 +1008,7 @@ def _main(args: argparse.Namespace, cfg) -> int:
                 if rec.still_recording():
                     log(f"still recording on the device, skipped for now: {rec.name}")
                     continue
-                if rec.size in note_sizes.get(rec.name, ()):
+                if not args.force and rec.size in note_sizes.get(rec.name, ()):
                     skipped_done += 1
                     LOG.debug("%s: an existing transcript already covers this size", rec.name)
                     continue
@@ -892,6 +1025,7 @@ def _main(args: argparse.Namespace, cfg) -> int:
                         f"{redact(str(exc))}")
                 device_copies.add(temp)
                 recordings.append((temp, recorder.LABEL))
+                recording_sources[temp] = source
                 pulled += 1
                 LOG.debug("Fetched from %s: %s (%s bytes)", device.name, rec.name, rec.size)
             if pulled == 0 and skipped_done:
@@ -907,6 +1041,7 @@ def _main(args: argparse.Namespace, cfg) -> int:
         for f in sorted(src_dir.iterdir()):
             if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS:
                 recordings.append((f, app))
+                recording_sources[f] = source
                 LOG.debug("Found recording: %s (%s, %s bytes)", f, app, f.stat().st_size)
     recordings.sort(key=lambda item: item[0])
     if not recordings:
@@ -932,7 +1067,7 @@ def _main(args: argparse.Namespace, cfg) -> int:
     if args.dry_run:
         for f, app in pending:
             log(f"  would transcribe: {f.name} ({app})")
-        result(f"transcripts: {len(pending)} (dry run)")
+        result(f"transcripts: {len(pending) + len(dry_run_listings)} (dry run)")
         return 0
 
     if not pending:
@@ -993,12 +1128,23 @@ def _main(args: argparse.Namespace, cfg) -> int:
             original = fingerprint(f.stat())
             status.item_progress("transcribe", "hashing recording", progress=.01)
             recording_hash = sha256_file(f)
+            source = recording_sources[f]
+            preprocessing = source.preprocessing or cfg.preprocessing
+            diarization_settings = source.diarization or cfg.diarization
+            if args.speakers is not None:
+                diarization_settings = replace(
+                    diarization_settings, min_speakers=args.speakers,
+                    max_speakers=args.speakers)
+            processing_info: dict = {}
             body, detected, speech_model, participants = transcribe(
                 f, model_name, language,
                 args.timestamps or os.environ.get("TRANSCRIBER_TIMESTAMPS", "0") == "1", engine,
                 diarization=not args.no_diarization
                 and os.environ.get("TRANSCRIBER_DIARIZATION", "1") != "0",
                 duration=meta.duration,
+                preprocessing=preprocessing,
+                diarization_settings=diarization_settings,
+                details=processing_info,
                 progress=lambda phase, **fields: status.item_progress(
                     "transcribe", phase, **fields))
             if not body.strip():
@@ -1025,6 +1171,8 @@ def _main(args: argparse.Namespace, cfg) -> int:
                 recording_sha256=recording_hash,
                 recording_size_bytes=original[2],
                 recording_duration_seconds=meta.duration,
+                speaker_profiles=processing_info.get("speaker_profiles"),
+                processing_info=processing_info,
             )
 
             tmp = dest_path.with_suffix(".md.tmp")

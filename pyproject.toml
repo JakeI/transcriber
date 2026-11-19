@@ -11,4 +11,7 @@ dependencies = [
     "resemblyzer>=0.1.4",
     "setuptools<81",
     "pyyaml>=6.0",
+    "stable-ts-whisperless[fw]==2.19.1",
+    "scipy>=1.11",
+    "librosa>=0.10",
 ]
