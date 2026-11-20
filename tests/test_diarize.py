@@ -1,622 +1,287 @@
-"""Tests for diarize.py — no network, no model downloads.
+"""Tests for diarize.py and speaker_backend.py — no network, no downloads.
 
-All clustering/embedding behaviour is tested with synthetic numpy data; the
-resemblyzer encoder and (where needed) the VAD are faked via monkeypatching.
+The pretrained Nemotron pipeline is never loaded. Turn-level behaviour is
+tested by faking ``diarize.predict``; tensor-level behaviour of
+``speaker_backend.predict`` by faking ``load_pipeline`` with real torch
+tensors and a stub processor. Audio is synthetic numpy or a stdlib-wave
+file under /tmp/opencode.
 """
 
-import math
-import sys
+import os
+import tempfile
+import types
 import unittest
 import wave
 from unittest import mock
 
 import numpy as np
+import torch
 
 import diarize
+import speaker_backend
+
+# 100 frames per second, as assumed by the fake backend below.
+FRAMES_PER_SECOND = 50
 
 
-def _cluster_embeddings(rng: np.random.Generator, base: np.ndarray, n: int) -> np.ndarray:
-    """``n`` noisy copies of ``base`` (unit-ish norm)."""
-    noise = rng.normal(scale=0.02, size=(n, base.shape[0]))
-    return base + noise
+def _audio(seconds: float) -> np.ndarray:
+    return np.zeros(int(seconds * diarize.SAMPLE_RATE), np.float32)
 
 
-def _freq_embedding(wav: np.ndarray, bins: int = 256) -> np.ndarray:
-    """Deterministic fake embedding: one-hot bin of the dominant frequency."""
-    spectrum = np.abs(np.fft.rfft(wav.astype(np.float64)))
-    freqs = np.fft.rfftfreq(wav.size, d=1.0 / diarize.SAMPLE_RATE)
-    peak = freqs[int(np.argmax(spectrum))] if wav.size else 0.0
-    vec = np.zeros(bins)
-    vec[int(peak) % bins] = 1.0
-    return vec
-
-
-class FakeEncoder:
-    """Offline stand-in for resemblyzer's VoiceEncoder."""
-
-    def embed_utterance(self, wav: np.ndarray) -> np.ndarray:
-        return _freq_embedding(wav)
-
-
-class AgglomerativeClusteringTest(unittest.TestCase):
-    def test_two_separated_clusters(self):
-        rng = np.random.default_rng(0)
-        a = _cluster_embeddings(rng, np.eye(8)[0], 4)
-        b = _cluster_embeddings(rng, np.eye(8)[1], 4)
-        labels = diarize._agglomerative_cluster(np.vstack([a, b]), 0.65)
-        self.assertEqual(len(set(labels)), 2)
-        # Each original group is internally consistent.
-        self.assertEqual(len(set(labels[:4])), 1)
-        self.assertEqual(len(set(labels[4:])), 1)
-        self.assertNotEqual(labels[0], labels[-1])
-
-    def test_single_cluster(self):
-        rng = np.random.default_rng(1)
-        emb = _cluster_embeddings(rng, np.eye(8)[3], 5)
-        labels = diarize._agglomerative_cluster(emb, 0.65)
-        self.assertEqual(len(set(labels)), 1)
-
-    def test_edge_cases(self):
-        self.assertEqual(diarize._agglomerative_cluster(np.empty((0, 8)), 0.65), [])
-        self.assertEqual(diarize._agglomerative_cluster(np.ones((1, 8)), 0.65), [0])
-        # Zero vectors must not crash.
-        labels = diarize._agglomerative_cluster(np.zeros((3, 8)), 0.65)
-        self.assertEqual(len(labels), 3)
-
-    @staticmethod
-    def _partition(labels) -> tuple:
-        """Canonical form of a labelling: label ids don't matter, the
-        grouping does (scipy and the numpy fallback number differently)."""
-        first: dict[int, int] = {}
-        return tuple(first.setdefault(label, len(first)) for label in labels)
-
-    def test_numpy_fallback_agrees_with_scipy(self):
-        """The pure-numpy fallback must produce the same partitions."""
-        rng = np.random.default_rng(2)
-        a = _cluster_embeddings(rng, np.eye(8)[0], 5)
-        b = _cluster_embeddings(rng, np.eye(8)[1], 5)
-        c = _cluster_embeddings(rng, np.eye(8)[2], 5)
-        emb = np.vstack([a, b, c])
-        for threshold in (0.3, 0.65, 0.9):
-            with self.subTest(threshold=threshold):
-                self.assertEqual(
-                    self._partition(diarize._agglomerative_cluster(emb, threshold)),
-                    self._partition(
-                        diarize._agglomerative_cluster_numpy(emb, threshold)),
-                )
-
-
-class SpeakerBoundsTest(unittest.TestCase):
-    @staticmethod
-    def _related_clusters(count: int, per_cluster: int, dim: int = 16,
-                          between_similarity: float = 0.5) -> np.ndarray:
-        """``count`` clusters whose pairwise similarity is ``between_similarity``.
-
-        Cluster ``i`` sits around ``sqrt(1-b)*e_i + sqrt(b)*w`` with ``w``
-        orthogonal to all ``e_i``, so different clusters correlate at ``b``
-        while members of one cluster stay much more similar to each other.
-        """
-        rng = np.random.default_rng(7)
-        bases = []
-        w = np.zeros(dim)
-        w[count:count + (dim - count)] = 1.0
-        w /= np.linalg.norm(w)
-        for i in range(count):
-            base = np.zeros(dim)
-            base[i] = np.sqrt(1 - between_similarity)
-            base += np.sqrt(between_similarity) * w
-            bases.append(_cluster_embeddings(rng, base, per_cluster))
-        return np.vstack(bases)
-
-    def test_too_many_clusters_are_merged_down(self):
-        # Regression test: when the default threshold yields more clusters
-        # than max_speakers, the threshold must be LOWERED (merging more),
-        # not raised. 12 clusters, max 8 -> must end with at most 8.
-        embeddings = self._related_clusters(12, 4)
-        labels = diarize._cluster_labels(embeddings, min_speakers=1,
-                                         max_speakers=8)
-        self.assertLessEqual(len(set(labels)), 8)
-
-    def test_min_speakers_bound_is_attempted(self):
-        # The same construction with a high between-cluster similarity keeps
-        # the clusters apart at the default threshold; there is nothing the
-        # nudge can do to create more clusters, so it must not change the
-        # result drastically either.
-        embeddings = self._related_clusters(4, 4, between_similarity=0.1)
-        labels = diarize._cluster_labels(embeddings, min_speakers=1,
-                                         max_speakers=8)
-        self.assertGreaterEqual(len(set(labels)), 1)
-        self.assertLessEqual(len(set(labels)), 4)
-
-
-class ClusterScaleTest(unittest.TestCase):
-    """Full-coverage budgets need clustering that scales — scipy only."""
-
-    def test_condensed_distances_match_scipy_pdist(self):
-        from scipy.spatial.distance import pdist
-
-        rng = np.random.default_rng(4)
-        emb = rng.normal(size=(37, 8))
-        np.testing.assert_allclose(
-            diarize._condensed_cosine_distances(emb),
-            pdist(emb, metric="cosine"),
-            atol=1e-9,
-        )
-
-    def test_32min_meeting_scale_clusters_bounded(self):
-        # ~1550 embeddings — a 32-minute meeting's window count at the
-        # full-coverage budget. The scipy path must handle this scale
-        # directly (blockwise condensed distances, O(n²)), not with an
-        # O(n³) Python loop.
-        rng = np.random.default_rng(3)
-        emb = np.vstack([
-            _cluster_embeddings(rng, np.eye(16)[0], 775),
-            _cluster_embeddings(rng, np.eye(16)[1], 775),
+class TurnIndexTest(unittest.TestCase):
+    def test_yields_overlapping_turns_with_durations(self):
+        index = diarize.TurnIndex([
+            {"start": 0.0, "end": 2.0, "speaker": "a"},
+            {"start": 5.0, "end": 7.0, "speaker": "b"},
         ])
-        labels = diarize._cluster_labels(emb, 1, 8)
-        self.assertEqual(len(set(labels)), 2)
-        self.assertEqual(len(set(labels[:775])), 1)
-        self.assertEqual(len(set(labels[775:])), 1)
+        self.assertEqual([(t["speaker"], round(o, 9))
+                          for t, o in index.overlaps(1.5, 5.5)],
+                         [("a", 0.5), ("b", 0.5)])
 
-    def test_exact_speaker_count_when_min_equals_max(self):
-        # Regression: enforcing a known speaker count via threshold nudges
-        # could overshoot the requested number. With min=max=4 the
-        # deterministic maxclust cut yields exactly 4 — and exactly ONE
-        # linkage build per call (the search re-cuts, never rebuilds).
-        import scipy.cluster.hierarchy as hierarchy
-
-        rng = np.random.default_rng(5)
-        emb = np.vstack([
-            _cluster_embeddings(rng, np.eye(16)[i], 40) for i in range(8)
+    def test_overlapping_turns_are_both_found(self):
+        index = diarize.TurnIndex([
+            {"start": 0.0, "end": 4.0, "speaker": "a"},
+            {"start": 2.0, "end": 3.0, "speaker": "b"},
         ])
-        real_linkage = hierarchy.linkage
-        calls: list[int] = []
+        self.assertEqual([t["speaker"] for t, _ in index.overlaps(2.5, 3.5)],
+                         ["a", "b"])
 
-        def counting(*args, **kwargs):
-            calls.append(1)
-            return real_linkage(*args, **kwargs)
+    def test_query_after_a_long_early_turn_is_still_found(self):
+        # The skip index must use the running maximum of the turn ends: an
+        # early SHORT turn must not hide a later LONG turn.
+        index = diarize.TurnIndex([
+            {"start": 0.0, "end": 1.0, "speaker": "a"},
+            {"start": 2.0, "end": 10.0, "speaker": "b"},
+        ])
+        self.assertEqual([t["speaker"] for t, _ in index.overlaps(4.0, 5.0)],
+                         ["b"])
 
-        with mock.patch.object(hierarchy, "linkage", side_effect=counting):
-            labels = diarize._cluster_labels(emb, 4, 4)
-            labels_again = diarize._cluster_labels(emb, 4, 4)
-        self.assertEqual(len(labels), len(emb))
-        self.assertEqual(len(set(labels)), 4)
-        for i in range(8):  # original clusters stay intact
-            self.assertEqual(len(set(labels[i * 40:(i + 1) * 40])), 1)
-        self.assertEqual(labels, labels_again)  # deterministic
-        self.assertEqual(len(calls), 2)  # one dendrogram per call
-
-    def test_threshold_nudge_reuses_one_dendrogram(self):
-        # Honoring max_speakers by lowering the threshold must re-cut the
-        # existing dendrogram, not rebuild it per step. (The clusters use
-        # the related construction with between-similarity 0.5 so that the
-        # nudge can actually merge them; plain orthogonal clusters can
-        # never merge at any threshold.)
-        import scipy.cluster.hierarchy as hierarchy
-
-        emb = SpeakerBoundsTest._related_clusters(12, 30)
-        real_linkage = hierarchy.linkage
-        calls: list[int] = []
-
-        def counting(*args, **kwargs):
-            calls.append(1)
-            return real_linkage(*args, **kwargs)
-
-        with mock.patch.object(hierarchy, "linkage", side_effect=counting):
-            labels = diarize._cluster_labels(emb, 1, 8)
-        self.assertLessEqual(len(set(labels)), 8)
-        self.assertEqual(len(calls), 1)
-
-    def test_exact_count_with_fully_tied_heights_honours_max(self):
-        # With perfectly identical embeddings every merge height ties and
-        # no horizontal cut can yield exactly 4 clusters; the cut must then
-        # still honour max_speakers and stay deterministic. (Fabricating
-        # extra speakers out of identical audio would be false certainty.)
-        emb = np.vstack([np.tile(np.eye(16)[i], (5, 1)) for i in range(8)])
-        labels = diarize._cluster_labels(emb, 4, 4)
-        self.assertLessEqual(len(set(labels)), 4)
-        self.assertEqual(labels, diarize._cluster_labels(emb, 4, 4))
-
-    def test_numpy_fallback_refuses_huge_sets(self):
-        # Without scipy, the pure-python fallback must fail fast on real
-        # recordings' window counts instead of running an O(n^3) loop for
-        # minutes (assign_speakers degrades gracefully upstream).
-        with mock.patch.dict(sys.modules, {"scipy": None}):
-            with self.assertRaises(RuntimeError):
-                diarize._agglomerative_cluster(
-                    np.ones((diarize._NUMPY_FALLBACK_MAX_EMBEDDINGS + 1, 8)),
-                    0.65,
-                )
+    def test_empty_index_and_invalid_turns_yield_nothing(self):
+        self.assertEqual(list(diarize.TurnIndex([]).overlaps(0.0, 10.0)), [])
+        index = diarize.TurnIndex([
+            {"start": float("nan"), "end": 1.0, "speaker": "a"},
+            {"start": 3.0, "end": 1.0, "speaker": "b"},  # reversed
+            {"start": 5.0, "end": 6.0, "speaker": "c"},
+        ])
+        self.assertEqual([t["speaker"] for t, _ in index.overlaps(0.0, 10.0)],
+                         ["c"])
 
 
-class OverlapMappingTest(unittest.TestCase):
-    CHUNKS = [
-        {"start": 0.0, "end": 5.0, "speaker": "Speaker 1"},
-        {"start": 5.0, "end": 10.0, "speaker": "Speaker 2"},
+class MapSegmentsTest(unittest.TestCase):
+    """_map_segments_to_speakers: word overlap wins, boundaries are bounded."""
+
+    TURNS = [
+        {"start": 0.0, "end": 2.0, "speaker": "0"},
+        {"start": 2.0, "end": 4.0, "speaker": "1"},
     ]
 
     def test_dominant_overlap_wins(self):
-        segments = [{"start": 4.0, "end": 8.0, "text": "hello"}]
-        mapped = diarize._map_segments_to_speakers(segments, self.CHUNKS)
-        self.assertEqual(mapped[0]["speaker"], "Speaker 2")
+        mapped = diarize._map_segments_to_speakers(
+            [{"start": 0.5, "end": 2.5, "text": "hello"}], self.TURNS)
+        self.assertEqual(mapped[0]["speaker"], "0")
+        self.assertEqual(mapped[0]["speaker_assignment"], "overlap")
         self.assertEqual(mapped[0]["text"], "hello")
 
-    def test_first_half_wins(self):
+    def test_support_is_aggregated_per_speaker(self):
+        # Two short turns of "1" together beat one turn of "0".
+        turns = [
+            {"start": 0.0, "end": 1.0, "speaker": "0"},
+            {"start": 1.0, "end": 2.0, "speaker": "1"},
+            {"start": 2.0, "end": 3.0, "speaker": "1"},
+        ]
         mapped = diarize._map_segments_to_speakers(
-            [{"start": 0.0, "end": 4.0}], self.CHUNKS
-        )
-        self.assertEqual(mapped[0]["speaker"], "Speaker 1")
+            [{"start": 0.0, "end": 3.0, "text": "w"}], turns)
+        self.assertEqual(mapped[0]["speaker"], "1")
 
-    def test_outside_segment_gets_no_speaker(self):
-        # Regression: the old code fell back to the nearest window's speaker
-        # even across long silence. Attribution now requires actual overlap.
+    def test_exact_boundary_tie_resolves_to_midpoint_speaker(self):
+        # 1.0 s vs 1.0 s of support: the NEW rule resolves the tie via the
+        # speaker active at the segment midpoint instead of Unknown.
         mapped = diarize._map_segments_to_speakers(
-            [{"start": 11.0, "end": 12.0}], self.CHUNKS
-        )
+            [{"start": 0.0, "end": 4.0, "text": "w"}], self.TURNS)
+        self.assertEqual(mapped[0]["speaker"], "1")
+        self.assertEqual(mapped[0]["speaker_assignment"], "overlap")
+
+    def test_segment_without_any_turn_overlap_gets_no_speaker(self):
+        # Regression spirit: never a nearest-speaker fallback across
+        # silence or past the recording's turns.
+        mapped = diarize._map_segments_to_speakers(
+            [{"start": 10.0, "end": 11.0}], self.TURNS)
+        self.assertNotIn("speaker", mapped[0])
+        self.assertNotIn("speaker_assignment", mapped[0])
+
+    def test_boundary_tolerance_assigns_single_local_speaker(self):
+        # A segment just past every turn may use the ±0.2 s tolerance, but
+        # only when exactly one speaker is locally active.
+        turns = [
+            {"start": 0.0, "end": 5.0, "speaker": "0"},
+            {"start": 5.0, "end": 10.0, "speaker": "1"},
+        ]
+        mapped = diarize._map_segments_to_speakers(
+            [{"start": 10.0, "end": 10.15}], turns)
+        self.assertEqual(mapped[0]["speaker"], "1")
+        self.assertEqual(mapped[0]["speaker_assignment"], "boundary")
+
+    def test_boundary_tolerance_refused_between_two_speakers(self):
+        # Two voices inside the tolerance window: never jump between them.
+        turns = [
+            {"start": 0.0, "end": 4.85, "speaker": "0"},
+            {"start": 5.15, "end": 9.0, "speaker": "1"},
+        ]
+        mapped = diarize._map_segments_to_speakers(
+            [{"start": 5.0, "end": 5.1}], turns)
         self.assertNotIn("speaker", mapped[0])
 
-    def test_overlap_is_aggregated_per_speaker(self):
-        # Regression: the old loop kept the FIRST window whose overlap was
-        # strictly greater, so equal-sized windows resolved towards whichever
-        # chunk came first. Summing per speaker, Speaker 2's two windows
-        # together beat Speaker 1's single window.
-        chunks = [
-            {"start": 0.0, "end": 1.0, "speaker": "Speaker 1"},
-            {"start": 1.0, "end": 2.0, "speaker": "Speaker 2"},
-            {"start": 2.0, "end": 3.0, "speaker": "Speaker 2"},
-        ]
+    def test_beyond_boundary_tolerance_gets_no_speaker(self):
         mapped = diarize._map_segments_to_speakers(
-            [{"start": 0.0, "end": 3.0, "text": "w"}], chunks
-        )
-        self.assertEqual(mapped[0]["speaker"], "Speaker 2")
+            [{"start": 10.3, "end": 10.5}], self.TURNS)
+        self.assertNotIn("speaker", mapped[0])
 
-    def test_exact_tie_is_left_unlabelled(self):
-        chunks = [
-            {"start": 0.0, "end": 1.0, "speaker": "Speaker 1"},
-            {"start": 1.0, "end": 2.0, "speaker": "Speaker 2"},
-        ]
+    def test_timing_unreliable_never_gets_a_speaker(self):
         mapped = diarize._map_segments_to_speakers(
-            [{"start": 0.0, "end": 2.0, "text": "w"}], chunks
-        )
-        self.assertEqual(mapped[0]["speaker"], diarize.UNKNOWN_SPEAKER)
-        self.assertEqual(diarize.count_speakers(mapped), 0)
+            [{"start": 0.5, "end": 1.0, "timing_unreliable": True}],
+            self.TURNS)
+        self.assertNotIn("speaker", mapped[0])
+        self.assertTrue(mapped[0]["timing_unreliable"])
 
-    def test_near_tie_counts_as_mixed_attribution(self):
-        # Runner-up within _MIXED_RATIO of the best speaker: uncertain, not
-        # "Speaker 1 with a bit more overlap".
-        chunks = [
-            {"start": 0.0, "end": 1.0, "speaker": "Speaker 1"},
-            {"start": 1.0, "end": 1.95, "speaker": "Speaker 2"},
-        ]
-        mapped = diarize._map_segments_to_speakers(
-            [{"start": 0.0, "end": 1.95, "text": "w"}], chunks
-        )
-        self.assertEqual(mapped[0]["speaker"], diarize.UNKNOWN_SPEAKER)
-
-    def test_clear_majority_is_labelled(self):
-        chunks = [
-            {"start": 0.0, "end": 1.0, "speaker": "Speaker 1"},
-            {"start": 1.0, "end": 2.0, "speaker": "Speaker 2"},
-        ]
-        mapped = diarize._map_segments_to_speakers(
-            [{"start": 0.2, "end": 2.0, "text": "w"}], chunks
-        )
-        self.assertEqual(mapped[0]["speaker"], "Speaker 2")
-
-    def test_timing_unreliable_and_zero_duration_get_no_speaker(self):
+    def test_invalid_times_never_get_a_speaker(self):
         segments = [
-            {"start": 0.5, "end": 1.0, "timing_unreliable": True},
-            {"start": 2.0, "end": 2.0},  # zero-duration word
-            {"start": 3.0, "end": 2.0},  # reversed bounds
+            {"start": float("nan"), "end": 1.0},
+            {"start": 0.0, "end": float("inf")},
+            {"start": -2.0, "end": 1.0},
+            {"start": 3.0, "end": 2.0},  # reversed
+            {"start": 2.0, "end": 2.0},  # zero duration
+            {"start": "bad", "end": 5.0},
+            {},
         ]
-        mapped = diarize._map_segments_to_speakers(segments, self.CHUNKS)
+        mapped = diarize._map_segments_to_speakers(segments, self.TURNS)
         for segment in mapped:
             self.assertNotIn("speaker", segment)
 
-    def test_stale_speaker_key_is_removed_before_mapping(self):
-        # A speaker key left by a previous mapping pass (or bad upstream
-        # data) must never survive: labels are recomputed from the spans.
+    def test_stale_speaker_keys_are_removed_and_recomputed(self):
         mapped = diarize._map_segments_to_speakers(
-            [{"start": 4.0, "end": 8.0, "speaker": "Speaker 7"}], self.CHUNKS
-        )
-        self.assertEqual(mapped[0]["speaker"], "Speaker 2")
+            [{"start": 2.5, "end": 3.0, "speaker": "Speaker 7",
+              "speaker_assignment": "overlap"}], self.TURNS)
+        self.assertEqual(mapped[0]["speaker"], "1")
 
     def test_unlabelled_segments_lose_stale_keys_too(self):
         for segment in (
             {"start": 0.5, "end": 1.0, "timing_unreliable": True,
              "speaker": "Speaker 1"},
             {"start": 2.0, "end": 2.0, "speaker": "Speaker 1"},
-            {"start": 11.0, "end": 12.0, "speaker": "Speaker 1"},  # no overlap
+            {"start": 10.0, "end": 11.0, "speaker": "Speaker 1"},
         ):
             with self.subTest(segment=segment):
                 mapped = diarize._map_segments_to_speakers([segment],
-                                                           self.CHUNKS)
+                                                           self.TURNS)
                 self.assertNotIn("speaker", mapped[0])
 
-    def test_nonfinite_negative_and_unparsable_times_get_no_speaker(self):
-        segments = [
-            {"start": float("nan"), "end": 5.0},
-            {"start": 0.0, "end": float("inf")},
-            {"start": -2.0, "end": 1.0},
-            {"start": 3.0, "end": 2.0},
-            {"start": "bad", "end": 5.0},
-        ]
-        mapped = diarize._map_segments_to_speakers(segments, self.CHUNKS)
-        for segment in mapped:
-            self.assertNotIn("speaker", segment)
-
-    def test_input_not_mutated(self):
-        segment = {"start": 4.0, "end": 8.0, "speaker": "Speaker 9"}
-        diarize._map_segments_to_speakers([segment], self.CHUNKS)
-        self.assertEqual(
-            segment, {"start": 4.0, "end": 8.0, "speaker": "Speaker 9"})
+    def test_input_is_not_mutated(self):
+        segment = {"start": 2.5, "end": 3.0, "speaker": "Speaker 9"}
+        diarize._map_segments_to_speakers([segment], self.TURNS)
+        self.assertEqual(segment,
+                         {"start": 2.5, "end": 3.0, "speaker": "Speaker 9"})
 
 
-class MergeTurnsTest(unittest.TestCase):
+class FillContextTest(unittest.TestCase):
+    """_fill_context: runs of tiny untimed tokens between one speaker."""
+
     @staticmethod
-    def _turns(chunks):
+    def _turns(speaker="0", gap_start=2.0, gap_end=2.7):
         return [
-            (t["start"], t["end"], t["speaker"])
-            for t in diarize._merge_turns(chunks)
+            {"start": 0.0, "end": gap_start, "speaker": speaker},
+            {"start": gap_end, "end": 10.0, "speaker": speaker},
         ]
 
-    def test_touching_same_speaker_windows_merge(self):
-        chunks = [
-            {"start": 0.0, "end": 2.5, "speaker": "Speaker 1"},
-            {"start": 1.25, "end": 3.75, "speaker": "Speaker 1"},
-            {"start": 2.5, "end": 5.0, "speaker": "Speaker 1"},
+    def _segments(self, mid_text="hm", **mid_extra):
+        return [
+            {"start": 1.0, "end": 2.0, "text": "a", "speaker": "0"},
+            {"start": 2.2, "end": 2.3, "text": mid_text, **mid_extra},
+            {"start": 2.8, "end": 3.0, "text": "b", "speaker": "0"},
         ]
-        self.assertEqual(self._turns(chunks), [(0.0, 5.0, "Speaker 1")])
 
-    def test_same_speaker_gap_stays_a_gap(self):
-        # Regression: turns used to merge across arbitrary silence,
-        # extending the previous speaker over speech that was never
-        # embedded. Gaps are preserved; nothing is attributed inside them.
-        chunks = [
-            {"start": 0.0, "end": 2.5, "speaker": "Speaker 1"},
-            {"start": 10.0, "end": 12.5, "speaker": "Speaker 1"},
+    def test_small_run_between_same_speaker_is_filled_as_context(self):
+        filled = diarize._fill_context(self._segments(), self._turns())
+        self.assertEqual(filled[1]["speaker"], "0")
+        self.assertEqual(filled[1]["speaker_assignment"], "context")
+
+    def test_timing_unreliable_stays_set_after_context_fill(self):
+        filled = diarize._fill_context(
+            self._segments(timing_unreliable=True), self._turns())
+        self.assertEqual(filled[1]["speaker"], "0")
+        self.assertEqual(filled[1]["speaker_assignment"], "context")
+        self.assertTrue(filled[1]["timing_unreliable"])
+
+    def test_gap_longer_than_one_second_is_not_bridged(self):
+        segments = self._segments()
+        segments[2] = {"start": 3.2, "end": 3.4, "text": "b", "speaker": "0"}
+        filled = diarize._fill_context(segments, self._turns())
+        self.assertNotIn("speaker", filled[1])
+
+    def test_speaker_change_is_not_bridged(self):
+        turns = self._turns()
+        turns[1]["speaker"] = "1"
+        segments = self._segments()
+        segments[2]["speaker"] = "1"
+        filled = diarize._fill_context(segments, turns)
+        self.assertNotIn("speaker", filled[1])
+
+    def test_another_voice_inside_the_gap_blocks_the_fill(self):
+        turns = self._turns() + [{"start": 2.3, "end": 2.4, "speaker": "1"}]
+        filled = diarize._fill_context(self._segments(), turns)
+        self.assertNotIn("speaker", filled[1])
+
+    def test_too_many_words_are_not_filled(self):
+        filled = diarize._fill_context(self._segments(mid_text="a b c d"),
+                                       self._turns())
+        self.assertNotIn("speaker", filled[1])
+
+    def test_run_at_the_recording_start_or_end_is_not_filled(self):
+        head = [{"start": 0.5, "end": 0.6, "text": "hm"},
+                {"start": 1.0, "end": 2.0, "text": "a", "speaker": "0"}]
+        tail = [{"start": 1.0, "end": 2.0, "text": "a", "speaker": "0"},
+                {"start": 2.2, "end": 2.3, "text": "hm"}]
+        filled = diarize._fill_context(head, self._turns())
+        self.assertNotIn("speaker", filled[0])
+        filled = diarize._fill_context(tail, self._turns())
+        self.assertNotIn("speaker", filled[1])
+
+    def test_invalid_neighbour_bounds_block_the_fill(self):
+        segments = self._segments()
+        segments[0]["start"], segments[0]["end"] = 3.0, 1.0  # invalid
+        filled = diarize._fill_context(segments, self._turns())
+        self.assertNotIn("speaker", filled[1])
+
+    def test_input_is_not_mutated(self):
+        segments = self._segments()
+        diarize._fill_context(segments, self._turns())
+        self.assertNotIn("speaker", segments[1])
+
+
+class NamedTurnsTest(unittest.TestCase):
+    def test_labels_are_ordered_by_first_appearance_across_both_views(self):
+        overlapping = [
+            {"start": 1.0, "end": 2.0, "speaker": "7"},
+            {"start": 0.0, "end": 1.0, "speaker": "3"},
         ]
-        self.assertEqual(
-            self._turns(chunks),
-            [(0.0, 2.5, "Speaker 1"), (10.0, 12.5, "Speaker 1")],
-        )
+        exclusive = [{"start": 0.5, "end": 1.0, "speaker": "5"}]
+        renamed_overlapping, renamed_exclusive = diarize._named_turns(
+            overlapping, exclusive)
+        self.assertEqual([t["speaker"] for t in renamed_overlapping],
+                         ["Speaker 3", "Speaker 1"])
+        self.assertEqual([t["speaker"] for t in renamed_exclusive],
+                         ["Speaker 2"])
+        # Other keys survive the rename.
+        self.assertEqual(renamed_overlapping[0]["start"], 1.0)
 
-    def test_speaker_change_in_overlap_splits_at_midpoint(self):
-        # Regression: the boundary used to be max(prev.end, ...) — the
-        # preceding speaker kept the whole overlap. It is now the midpoint
-        # of the overlap, and the previous turn's end is reduced to it.
-        chunks = [
-            {"start": 0.0, "end": 2.5, "speaker": "Speaker 1"},
-            {"start": 1.25, "end": 3.75, "speaker": "Speaker 2"},
-        ]
-        self.assertEqual(
-            self._turns(chunks),
-            [(0.0, 1.875, "Speaker 1"), (1.875, 3.75, "Speaker 2")],
-        )
-
-    def test_speaker_change_without_overlap_keeps_gap(self):
-        chunks = [
-            {"start": 0.0, "end": 2.0, "speaker": "Speaker 1"},
-            {"start": 5.0, "end": 7.0, "speaker": "Speaker 2"},
-        ]
-        self.assertEqual(
-            self._turns(chunks),
-            [(0.0, 2.0, "Speaker 1"), (5.0, 7.0, "Speaker 2")],
-        )
-
-    def test_no_attribution_inside_gaps(self):
-        turns = diarize._merge_turns([
-            {"start": 0.0, "end": 2.0, "speaker": "Speaker 1"},
-            {"start": 5.0, "end": 7.0, "speaker": "Speaker 2"},
-        ])
-        mapped = diarize._map_segments_to_speakers(
-            [{"start": 3.0, "end": 4.0, "text": "gap"}], turns
-        )
-        self.assertNotIn("speaker", mapped[0])
-
-
-def _fake_embed_chunks(encoder, audio, windows):
-    """Offline stand-in for _embed_chunks (skips resemblyzer preprocessing)."""
-    embedded = []
-    for start, end in windows:
-        piece = audio[int(start * diarize.SAMPLE_RATE) : int(end * diarize.SAMPLE_RATE)]
-        embedding = np.asarray(encoder.embed_utterance(piece), dtype=np.float64)
-        embedded.append({"start": start, "end": end, "embedding": embedding})
-    return embedded
-
-
-def _majority_voice_embed_factory(blocks):
-    """Fake _embed_chunks: one-hot of the window's majority voice.
-
-    ``blocks`` is a list of ``(start, end, voice_index)`` spans of known
-    speaker turns; each embedding window gets the one-hot vector of the
-    voice it spends the most time on (a stand-in for a real speaker
-    encoder, which also reflects the dominant content).
-    """
-
-    def fake_embed(encoder, audio, windows):
-        embedded = []
-        for start, end in windows:
-            durations: dict[int, float] = {}
-            for block_start, block_end, voice in blocks:
-                overlap = min(end, block_end) - max(start, block_start)
-                if overlap > 0:
-                    durations[voice] = durations.get(voice, 0.0) + overlap
-            voice = max(durations.items(), key=lambda kv: (kv[1], -kv[0]))[0]
-            vector = np.zeros(8)
-            vector[voice] = 1.0
-            embedded.append({"start": start, "end": end, "embedding": vector})
-        return embedded
-
-    return fake_embed
-
-
-class AssignSpeakersTest(unittest.TestCase):
-    def _fake_audio_and_speech(self, chunk_len=2.0, n_chunks=4):
-        # Alternating 150 Hz / 400 Hz "voices", speech windows to match.
-        voices = [150.0, 400.0]
-        audio = np.zeros(0, dtype=np.float32)
-        speech = []
-        for i in range(n_chunks):
-            start = i * chunk_len
-            t = np.arange(int(chunk_len * diarize.SAMPLE_RATE)) / diarize.SAMPLE_RATE
-            audio = np.concatenate(
-                [audio, (0.3 * np.sin(2 * np.pi * voices[i % 2] * t)).astype(np.float32)]
-            )
-            speech.append((start, start + chunk_len))
-        return audio, speech
-
-    def _mocks(self, audio, speech, embed_chunks=_fake_embed_chunks):
-        """Four patchers for the diarization pipeline steps, already entered."""
-        from contextlib import ExitStack
-
-        stack = ExitStack()
-        for patcher in (
-            mock.patch.object(diarize, "_load_audio", return_value=audio),
-            mock.patch.object(diarize, "_detect_speech", return_value=speech),
-            mock.patch.object(diarize, "_build_encoder", return_value=FakeEncoder()),
-            mock.patch.object(diarize, "_embed_chunks", side_effect=embed_chunks),
-        ):
-            stack.enter_context(patcher)
-        return stack
-
-    def _assign(self, audio, speech, segments, embed_chunks=_fake_embed_chunks):
-        with self._mocks(audio, speech, embed_chunks):
-            return diarize.assign_speakers("fake.wav", segments)
-
-    def _turns(self, audio, speech, embed_chunks=_fake_embed_chunks):
-        with self._mocks(audio, speech, embed_chunks):
-            return diarize.diarize_turns("fake.wav")
-
-    def test_full_plumbing_with_fake_encoder(self):
-        audio, speech = self._fake_audio_and_speech()
-        segments = [
-            {"start": 0.5, "end": 1.5, "text": "a"},
-            {"start": 2.5, "end": 3.5, "text": "b"},
-        ]
-        with self._mocks(audio, speech):
-            result = diarize.assign_speakers("fake.wav", segments)
-
-        self.assertEqual([seg["text"] for seg in result], ["a", "b"])
-        speakers = [seg["speaker"] for seg in result]
-        self.assertTrue(all(s and s.startswith("Speaker ") for s in speakers))
-        self.assertEqual(diarize.count_speakers(result), 2)
-        # Ordered by first appearance.
-        self.assertEqual(speakers[0], "Speaker 1")
-        self.assertEqual(speakers[1], "Speaker 2")
-
-    def test_multi_speaker_words_inside_one_long_region(self):
-        # Regression: a long merged VAD region used to collapse onto one
-        # dominant speaker (the first equal-sized window won ties). With
-        # word-level segments inside ONE detected speech region, each word
-        # must get the speaker of the turn it falls in.
-        blocks = [(0.0, 3.0, 0), (3.0, 6.0, 1), (6.0, 9.0, 0), (9.0, 12.0, 1)]
-        audio = np.zeros(int(12.0 * diarize.SAMPLE_RATE), np.float32)
-        words = [
-            {"start": 1.0, "end": 1.5, "text": "eins"},
-            {"start": 4.0, "end": 4.5, "text": "zwei"},
-            {"start": 7.0, "end": 7.5, "text": "drei"},
-            {"start": 10.0, "end": 10.5, "text": "vier"},
-        ]
-        embed = _majority_voice_embed_factory(blocks)
-        result = self._assign(audio, [(0.0, 12.0)], words, embed_chunks=embed)
-        self.assertEqual(
-            [seg["speaker"] for seg in result],
-            ["Speaker 1", "Speaker 2", "Speaker 1", "Speaker 2"],
-        )
-        self.assertEqual(diarize.count_speakers(result), 2)
-
-    # Note: a single whole-region blob segment stays majority-biased by
-    # window granularity even with aggregated mapping (the window grid is
-    # never perfectly symmetric across speakers). Accurate attribution for
-    # such spans is exactly what word-level alignment provides upstream;
-    # diarize's guarantees are the unit-tested ones above: per-speaker
-    # aggregation, no nearest-fallback, ties/mixed -> UNKNOWN_SPEAKER.
-
-    def test_diarize_turns_merge_same_speaker_windows(self):
-        audio = np.zeros(int(4.0 * diarize.SAMPLE_RATE), np.float32)
-        t = np.arange(int(4.0 * diarize.SAMPLE_RATE)) / diarize.SAMPLE_RATE
-        audio = (0.3 * np.sin(2 * np.pi * 150.0 * t)).astype(np.float32)
-        with self._mocks(audio, [(0.0, 4.0)]):
-            turns = diarize.diarize_turns("fake.wav")
-        self.assertEqual(len(turns), 1)
-        self.assertEqual(turns[0]["speaker"], "Speaker 1")
-        self.assertAlmostEqual(turns[0]["start"], 0.0)
-        self.assertAlmostEqual(turns[0]["end"], 4.0)
-
-    def test_diarize_turns_follow_speaker_changes(self):
-        audio, speech = self._fake_audio_and_speech()
-        with self._mocks(audio, speech):
-            turns = diarize.diarize_turns("fake.wav")
-        self.assertEqual(
-            [(t["speaker"], round(t["start"], 3), round(t["end"], 3))
-             for t in turns],
-            [("Speaker 1", 0.0, 2.0), ("Speaker 2", 2.0, 4.0),
-             ("Speaker 1", 4.0, 6.0), ("Speaker 2", 6.0, 8.0)],
-        )
-
-    def test_diarize_turns_degrade_gracefully(self):
-        with mock.patch.object(
-            diarize, "_load_audio", side_effect=RuntimeError("no audio")
-        ):
-            with self.assertLogs("recordings.diarize", level="WARNING"):
-                self.assertEqual(diarize.diarize_turns("fake.wav"), [])
-
-    def test_unreliable_words_are_never_labelled(self):
-        audio, speech = self._fake_audio_and_speech()
-        segments = [
-            {"start": 0.5, "end": 1.0, "text": "a", "timing_unreliable": True},
-            {"start": 2.5, "end": 2.5, "text": "b"},  # zero-duration word
-            {"start": 4.5, "end": 5.0, "text": "c"},
-        ]
-        with self._mocks(audio, speech):
-            result = diarize.assign_speakers("fake.wav", segments)
-        self.assertNotIn("speaker", result[0])
-        self.assertNotIn("speaker", result[1])
-        self.assertEqual(result[2]["speaker"], "Speaker 1")
-
-    def test_input_untouched_and_reordered_safe(self):
-        audio, speech = self._fake_audio_and_speech()
-        segments = [{"start": 0.0, "end": 1.0}, {"start": 2.0, "end": 3.0}]
-        with self._mocks(audio, speech):
-            result = diarize.assign_speakers("fake.wav", segments)
-        self.assertEqual(len(result), len(segments))
-        for original in segments:
-            self.assertNotIn("speaker", original)
-        self.assertEqual([s["start"] for s in result], [0.0, 2.0])
-
-    def test_encoder_failure_degrades_gracefully(self):
-        audio, speech = self._fake_audio_and_speech()
-        segments = [{"start": 0.0, "end": 1.0, "text": "x"}]
-        from contextlib import ExitStack
-
-        with ExitStack() as stack:
-            stack.enter_context(
-                mock.patch.object(diarize, "_load_audio", return_value=audio))
-            stack.enter_context(
-                mock.patch.object(diarize, "_detect_speech", return_value=speech))
-            stack.enter_context(mock.patch.object(
-                diarize, "_build_encoder",
-                side_effect=ImportError("no resemblyzer")))
-            with self.assertLogs("recordings.diarize", level="WARNING") as logs:
-                result = diarize.assign_speakers("fake.wav", segments)
-        self.assertEqual(result[0]["text"], "x")
-        self.assertNotIn("speaker", result[0])
-        self.assertTrue(any("diarization failed" in m for m in logs.output))
-        self.assertEqual(diarize.count_speakers(result), 0)
-
-    def test_no_speech_windows_degrades_gracefully(self):
-        segments = [{"start": 0.0, "end": 1.0}]
-        with mock.patch.object(
-            diarize, "_load_audio", return_value=np.zeros(16000, np.float32)
-        ), mock.patch.object(diarize, "_detect_speech", return_value=[]):
-            result = diarize.assign_speakers("fake.wav", segments)
-        self.assertNotIn("speaker", result[0])
-        self.assertEqual(diarize.count_speakers(result), 0)
-
-    def test_empty_segments(self):
-        self.assertEqual(diarize.assign_speakers("fake.wav", []), [])
-        self.assertEqual(diarize.count_speakers([]), 0)
+    def test_overlapping_and_exclusive_share_the_label_space(self):
+        overlapping = [{"start": 0.0, "end": 4.0, "speaker": "0"}]
+        exclusive = [{"start": 0.0, "end": 2.0, "speaker": "0"},
+                     {"start": 2.0, "end": 4.0, "speaker": "1"}]
+        renamed_overlapping, renamed_exclusive = diarize._named_turns(
+            overlapping, exclusive)
+        self.assertEqual(renamed_overlapping[0]["speaker"], "Speaker 1")
+        self.assertEqual([t["speaker"] for t in renamed_exclusive],
+                         ["Speaker 1", "Speaker 2"])
 
 
 class CountSpeakersTest(unittest.TestCase):
@@ -641,12 +306,278 @@ class CountSpeakersTest(unittest.TestCase):
         self.assertEqual(diarize.count_speakers([]), 0)
 
 
+def _patch_predict(overlapping, exclusive, metadata=None):
+    """Patch the heavy model: fake turns instead of a neural forward."""
+    meta = {"backend": "transformers", "model": "fake/model",
+            "device": "cpu", "exclusive_assignment": True}
+    meta.update(metadata or {})
+    return (
+        mock.patch.object(diarize, "_load_audio", return_value=_audio(4.0)),
+        mock.patch.object(diarize, "predict",
+                          return_value=(overlapping, exclusive, meta)),
+    )
+
+
+class DiarizeTurnsTest(unittest.TestCase):
+    OVERLAPPING = [
+        {"start": 0.0, "end": 2.0, "speaker": "0"},
+        {"start": 1.0, "end": 3.0, "speaker": "1"},
+    ]
+    EXCLUSIVE = [
+        {"start": 0.0, "end": 1.5, "speaker": "0"},
+        {"start": 1.5, "end": 3.0, "speaker": "1"},
+    ]
+
+    def test_returns_overlapping_turns_by_default(self):
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)), \
+             mock.patch.object(diarize, "predict", return_value=(
+                 self.OVERLAPPING, self.EXCLUSIVE, {"backend": "x"})):
+            turns = diarize.diarize_turns("fake.wav")
+        self.assertEqual([t["speaker"] for t in turns],
+                         ["Speaker 1", "Speaker 2"])
+
+    def test_exclusive_flag_selects_the_exclusive_view(self):
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)), \
+             mock.patch.object(diarize, "predict", return_value=(
+                 self.OVERLAPPING, self.EXCLUSIVE, {"backend": "x"})):
+            turns = diarize.diarize_turns("fake.wav", exclusive=True)
+        self.assertEqual([t["start"] for t in turns], [0.0, 1.5])
+
+    def test_turns_get_stable_recording_wide_labels(self):
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)), \
+             mock.patch.object(diarize, "predict", return_value=(
+                 self.OVERLAPPING, self.EXCLUSIVE, {})):
+            turns = diarize.diarize_turns("fake.wav", exclusive=True)
+        self.assertEqual([t["speaker"] for t in turns],
+                         ["Speaker 1", "Speaker 2"])
+
+    def test_details_receive_backend_metadata_and_count(self):
+        details = {}
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)), \
+             mock.patch.object(diarize, "predict", return_value=(
+                 self.OVERLAPPING, self.EXCLUSIVE,
+                 {"backend": "transformers", "model": "fake/model"})):
+            diarize.diarize_turns("fake.wav", details=details)
+        self.assertEqual(details["backend"], "transformers")
+        self.assertEqual(details["model"], "fake/model")
+        self.assertEqual(details["detected_speakers"], 2)
+        self.assertEqual(details["warnings"], [])
+
+    def test_missing_min_speakers_warns_and_is_not_fabricated(self):
+        details = {}
+        single = [{"start": 0.0, "end": 2.0, "speaker": "0"}]
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)), \
+             mock.patch.object(diarize, "predict", return_value=(
+                 single, single, {})):
+            turns = diarize.diarize_turns("fake.wav", min_speakers=2,
+                                          details=details)
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(details["detected_speakers"], 1)
+        self.assertTrue(any("not fabricated" in warning
+                            for warning in details["warnings"]))
+
+    def test_invalid_speaker_bounds_are_rejected(self):
+        for min_speakers, max_speakers in ((0, 8), (3, 2), (1, 9)):
+            with self.subTest(min_speakers=min_speakers,
+                              max_speakers=max_speakers):
+                with self.assertRaises(ValueError):
+                    diarize._predict_turns("fake.wav", min_speakers,
+                                           max_speakers, None)
+
+    def test_failure_degrades_to_no_turns_with_unavailable_backend(self):
+        details = {}
+        with mock.patch.object(diarize, "_load_audio",
+                               side_effect=RuntimeError("no audio")), \
+             self.assertLogs("recordings.diarize", level="WARNING"):
+            turns = diarize.diarize_turns("fake.wav", details=details)
+        self.assertEqual(turns, [])
+        self.assertEqual(details["backend"], "unavailable")
+        self.assertTrue(any("unavailable" in warning
+                            for warning in details["warnings"]))
+
+    def test_argument_errors_degrade_gracefully_too(self):
+        # transcriber.py's contract: a diarization problem never raises out
+        # of diarize_turns; the caller sees no labels, not a traceback.
+        details = {}
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)):
+            turns = diarize.diarize_turns("fake.wav", min_speakers=0,
+                                          details=details)
+        self.assertEqual(turns, [])
+        self.assertEqual(details["backend"], "unavailable")
+
+
+class AssignSpeakersTest(unittest.TestCase):
+    OVERLAPPING = [
+        {"start": 0.0, "end": 2.0, "speaker": "0"},
+        {"start": 2.0, "end": 4.0, "speaker": "1"},
+    ]
+    EXCLUSIVE = [
+        {"start": 0.0, "end": 2.0, "speaker": "0"},
+        {"start": 2.0, "end": 4.0, "speaker": "1"},
+    ]
+
+    def _assign(self, segments, overlapping=None, exclusive=None, **kwargs):
+        overlapping = self.OVERLAPPING if overlapping is None else overlapping
+        exclusive = self.EXCLUSIVE if exclusive is None else exclusive
+        load_patch, predict_patch = _patch_predict(overlapping, exclusive)
+        with load_patch, predict_patch:
+            return diarize.assign_speakers("fake.wav", segments, **kwargs)
+
+    def test_full_plumbing_assigns_stable_labels_by_first_appearance(self):
+        segments = [
+            {"start": 2.5, "end": 3.0, "text": "b"},
+            {"start": 0.5, "end": 1.0, "text": "a"},
+        ]
+        result = self._assign(segments)
+        self.assertEqual([seg["text"] for seg in result], ["b", "a"])
+        self.assertEqual([seg["speaker"] for seg in result],
+                         ["Speaker 2", "Speaker 1"])
+        self.assertEqual(diarize.count_speakers(result), 2)
+
+    def test_labels_span_both_turn_views(self):
+        # A speaker appearing only in the exclusive view still participates
+        # in the recording-wide numbering, ordered by first appearance.
+        overlapping = [
+            {"start": 2.0, "end": 4.0, "speaker": "1"},
+            {"start": 0.0, "end": 1.0, "speaker": "0"},
+        ]
+        exclusive = [{"start": 0.0, "end": 4.0, "speaker": "0"}]
+        result = self._assign(
+            [{"start": 0.2, "end": 0.8, "text": "a"}],
+            overlapping=overlapping, exclusive=exclusive)
+        self.assertEqual(result[0]["speaker"], "Speaker 1")
+
+    def test_empty_segments_short_circuit_without_the_model(self):
+        predict_patch = mock.patch.object(
+            diarize, "predict",
+            side_effect=AssertionError("model must not run"))
+        with predict_patch:
+            self.assertEqual(diarize.assign_speakers("fake.wav", []), [])
+
+    def test_failure_returns_segments_unchanged_without_labels(self):
+        segments = [{"start": 0.5, "end": 1.0, "text": "a"}]
+        details = {}
+        with mock.patch.object(diarize, "_load_audio",
+                               return_value=_audio(4.0)), \
+             mock.patch.object(diarize, "predict",
+                               side_effect=RuntimeError("model exploded")), \
+                self.assertLogs("recordings.diarize", level="WARNING"):
+            result = diarize.assign_speakers("fake.wav", segments,
+                                             details=details)
+        self.assertEqual(result, [{"start": 0.5, "end": 1.0, "text": "a"}])
+        self.assertEqual(diarize.count_speakers(result), 0)
+        self.assertEqual(details["backend"], "unavailable")
+
+    def test_details_report_words_and_fraction(self):
+        segments = [
+            {"start": 0.5, "end": 1.0, "text": "a b"},
+            {"start": 10.0, "end": 10.5, "text": "c"},  # no overlap at all
+        ]
+        details = {}
+        result = self._assign(segments, details=details)
+        self.assertEqual(details["words"], 3)
+        self.assertEqual(details["unattributed_words"], 1)
+        self.assertEqual(details["contextual_words"], 0)
+        self.assertAlmostEqual(details["attributed_word_fraction"], 2 / 3)
+        self.assertEqual(details["detected_speakers"], 2)
+        self.assertEqual(details["backend"], "transformers")
+        self.assertNotIn("speaker", result[1])
+
+    def test_all_labelled_gives_full_fraction(self):
+        segments = [{"start": 0.5, "end": 1.5, "text": "a b"}]
+        details = {}
+        self._assign(segments, details=details)
+        self.assertEqual(details["attributed_word_fraction"], 1.0)
+        self.assertEqual(details["unattributed_words"], 0)
+
+    def test_context_fill_through_the_main_entry(self):
+        overlapping = [
+            {"start": 0.0, "end": 2.0, "speaker": "0"},
+            {"start": 2.7, "end": 10.0, "speaker": "0"},
+        ]
+        exclusive = list(overlapping)
+        segments = [
+            {"start": 1.0, "end": 2.0, "text": "a"},
+            {"start": 2.2, "end": 2.3, "text": "hm"},
+            {"start": 2.8, "end": 3.0, "text": "b"},
+        ]
+        details = {}
+        result = self._assign(segments, overlapping=overlapping,
+                              exclusive=exclusive, details=details)
+        self.assertEqual([seg["speaker"] for seg in result],
+                         ["Speaker 1"] * 3)
+        self.assertEqual(result[1]["speaker_assignment"], "context")
+        self.assertEqual(details["contextual_words"], 1)
+        self.assertEqual(details["attributed_word_fraction"], 1.0)
+
+    def test_boundary_assignment_through_the_main_entry(self):
+        overlapping = [
+            {"start": 0.0, "end": 5.0, "speaker": "0"},
+            {"start": 5.0, "end": 10.0, "speaker": "1"},
+        ]
+        segments = [{"start": 10.0, "end": 10.15, "text": "hi"}]
+        result = self._assign(segments, overlapping=overlapping,
+                              exclusive=list(overlapping))
+        self.assertEqual(result[0]["speaker"], "Speaker 2")
+        self.assertEqual(result[0]["speaker_assignment"], "boundary")
+
+    def test_tie_resolves_to_midpoint_speaker_not_unknown(self):
+        segments = [{"start": 0.0, "end": 4.0, "text": "w"}]
+        result = self._assign(segments)
+        self.assertEqual(result[0]["speaker"], "Speaker 2")
+
+    def test_unreliable_and_invalid_segments_are_never_labelled(self):
+        segments = [
+            {"start": 0.5, "end": 1.0, "text": "a", "timing_unreliable": True},
+            {"start": 2.5, "end": 2.5, "text": "b"},  # zero duration
+            {"start": float("nan"), "end": 1.0, "text": "c"},
+            {"start": 2.5, "end": 3.0, "text": "d"},
+        ]
+        result = self._assign(segments)
+        self.assertNotIn("speaker", result[0])
+        self.assertNotIn("speaker", result[1])
+        self.assertNotIn("speaker", result[2])
+        self.assertEqual(result[3]["speaker"], "Speaker 2")
+
+    def test_min_speakers_does_not_fabricate_speakers(self):
+        single = [{"start": 0.0, "end": 2.0, "speaker": "0"}]
+        segments = [{"start": 0.5, "end": 1.0, "text": "a"}]
+        details = {}
+        result = self._assign(segments, overlapping=single,
+                              exclusive=list(single), min_speakers=3,
+                              details=details)
+        self.assertEqual([seg["speaker"] for seg in result], ["Speaker 1"])
+        self.assertEqual(diarize.count_speakers(result), 1)
+        self.assertTrue(any("not fabricated" in warning
+                            for warning in details["warnings"]))
+
+    def test_no_turns_on_silence_yields_no_labels(self):
+        segments = [{"start": 0.5, "end": 1.0, "text": "a"}]
+        details = {}
+        result = self._assign(segments, overlapping=[], exclusive=[],
+                              details=details)
+        self.assertNotIn("speaker", result[0])
+        self.assertEqual(details["attributed_word_fraction"], 0.0)
+        self.assertEqual(details["detected_speakers"], 0)
+
+    def test_input_is_not_mutated_and_order_is_kept(self):
+        segments = [{"start": 0.5, "end": 1.0, "text": "a"},
+                    {"start": 2.5, "end": 3.0, "text": "b"}]
+        result = self._assign(segments)
+        self.assertEqual([s["start"] for s in result], [0.5, 2.5])
+        for original in segments:
+            self.assertNotIn("speaker", original)
+
+
 class LoadAudioTest(unittest.TestCase):
     def test_reads_wav_file_mono_16k(self):
         """Small synthetic wav written with stdlib wave; decoded offline."""
-        import os
-        import tempfile
-
         sr = 8000
         t = np.arange(sr) / sr
         x = (0.2 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
@@ -662,82 +593,180 @@ class LoadAudioTest(unittest.TestCase):
 
 
 class SpeechDetectionTest(unittest.TestCase):
-    def test_no_vad_speech_does_not_fabricate_uniform_speaker_windows(self):
+    def test_sample_offsets_are_converted_to_seconds(self):
+        # Compatibility helper for legacy paragraph partitioning: the VAD's
+        # sample indices become (start, end) seconds.
         with mock.patch("faster_whisper.vad.get_speech_timestamps",
-                        return_value=[]), \
-             self.assertLogs("recordings.diarize", level="WARNING"):
-            self.assertEqual(
-                diarize._detect_speech(np.zeros(16000, dtype=np.float32)), [])
+                        return_value=[{"start": 1600, "end": 32000},
+                                      {"start": 48000, "end": 64000}]):
+            speech = diarize._detect_speech(np.zeros(64000, np.float32))
+        self.assertEqual(speech, [(0.1, 2.0), (3.0, 4.0)])
 
 
-class WindowSplittingTest(unittest.TestCase):
-    def test_long_chunk_is_split(self):
-        windows = diarize._split_windows([(0.0, 10.0)])
-        self.assertTrue(all(e - s <= diarize._MAX_WINDOW_S + 1e-9 for s, e in windows))
-        self.assertEqual(windows[0][0], 0.0)
-        self.assertEqual(windows[-1][1], 10.0)
+class _FakeInputs(dict):
+    """Stand-in for a transformers BatchFeature (mapping + attributes)."""
 
-    def test_windows_overlap_by_the_hop(self):
-        # Fixed short windows advance in _HOP_S steps, so consecutive
-        # windows overlap instead of tiling — turn boundaries stay visible.
-        windows = diarize._split_windows([(0.0, 10.0)])
-        for (s0, _), (s1, _) in zip(windows, windows[1:]):
-            self.assertAlmostEqual(s1 - s0, diarize._HOP_S)
+    def __init__(self, frames):
+        super().__init__(
+            attention_mask=torch.ones(1, frames, dtype=torch.long))
 
-    def test_tiny_tail_is_dropped_not_glued_across_silence(self):
-        # Regression: the old code extended the previous window to swallow a
-        # short remainder — possibly across long silence before the next
-        # chunk. Windows now stay inside their own speech chunk.
-        windows = diarize._split_windows([(0.0, 2.5), (10.0, 12.2), (30.0, 30.3)])
-        self.assertTrue(all(e <= 2.5 or s >= 10.0 for s, e in windows))
-        self.assertTrue(all(s < 12.2 and e <= 12.2 for s, e in windows if s >= 10.0))
-        self.assertEqual(windows[-1], (10.0, 12.2))
-        # A chunk shorter than the minimum window yields no window at all.
+    @property
+    def attention_mask(self):
+        return self["attention_mask"]
+
+    def to(self, device):
+        return self
+
+
+class _FakeProcessor:
+    """Stand-in for the Nemotron processor: frame grid + span extraction."""
+
+    def __call__(self, audio, sampling_rate=None, return_tensors=None):
+        frames = int(round(len(audio) / diarize.SAMPLE_RATE
+                           * FRAMES_PER_SECOND))
+        return _FakeInputs(max(frames, 1))
+
+    def extract_speaker_dict(self, logits, mask):
+        frames = mask.shape[1]
+        active = ((logits.sigmoid() > .5)[0, :frames]
+                  & mask.bool()[0, :frames, None])
+        segments = []
+        for channel in range(logits.shape[-1]):
+            span = None
+            for frame in range(frames):
+                if active[frame, channel]:
+                    if span is None:
+                        span = {"Start": frame / FRAMES_PER_SECOND,
+                                "Speaker": str(channel)}
+                    span["End"] = (frame + 1) / FRAMES_PER_SECOND
+                elif span is not None:
+                    segments.append(span)
+                    span = None
+            if span is not None:
+                segments.append(span)
+        return [sorted(segments, key=lambda s: s["Start"])]
+
+
+class _JunkProcessor(_FakeProcessor):
+    """Returns canned raw segments, to exercise the turns() conversion."""
+
+    def __init__(self, segments):
+        self.segments = segments
+
+    def extract_speaker_dict(self, logits, mask):
+        return [list(self.segments)]
+
+
+class _FakeModel:
+    def __init__(self, argmax, channels=2, extra=None):
+        self.device = "cpu"
+        self.config = types.SimpleNamespace(chunk_length=100)
+        self.argmax = argmax          # per-frame argmax channel
+        self.channels = channels
+        self.extra = extra or {}      # frame -> additional boosted channel
+        self.hooks = []
+        self.model = self             # hook registration target
+
+    def register_forward_hook(self, hook):
+        self.hooks.append(hook)
+        return types.SimpleNamespace(remove=lambda: self.hooks.remove(hook))
+
+    def __call__(self, **inputs):
+        for hook in list(self.hooks):
+            hook(self, (), None)
+        frames = len(self.argmax)
+        logits = torch.full((1, frames, self.channels), -10.0)
+        for frame, channel in enumerate(self.argmax):
+            logits[0, frame, channel] = 10.0
+        for frame, channel in self.extra.items():
+            logits[0, frame, channel] = 5.0  # active but not the argmax
+        return types.SimpleNamespace(logits=logits)
+
+
+class BackendPredictTest(unittest.TestCase):
+    """speaker_backend.predict with real torch tensors, no real model."""
+
+    def _predict(self, model, processor=None, audio_seconds=2.0, **kwargs):
+        processor = processor or _FakeProcessor()
+        audio = _audio(audio_seconds)
+        with mock.patch.object(speaker_backend, "load_pipeline",
+                               return_value=(processor, model)):
+            return speaker_backend.predict(audio, **kwargs)
+
+    def test_two_speakers_produce_turns_and_metadata(self):
+        model = _FakeModel([0] * 50 + [1] * 50)
+        overlapping, exclusive, meta = self._predict(model)
         self.assertEqual(
-            [w for w in windows if w[0] >= 30.0], []
-        )
+            [(t["speaker"], t["start"], t["end"]) for t in overlapping],
+            [("0", 0.0, 1.0), ("1", 1.0, 2.0)])
+        self.assertEqual(overlapping, exclusive)
+        self.assertEqual(meta["backend"], "transformers")
+        self.assertEqual(meta["model"], speaker_backend.MODEL_ID)
+        self.assertEqual(meta["revision"], speaker_backend.MODEL_REVISION)
+        self.assertEqual(meta["device"], "cpu")
+        self.assertTrue(meta["exclusive_assignment"])
 
-    def test_32min_meeting_is_fully_covered_within_budget(self):
-        # Regression: the old 600-window budget left most of a 32-minute
-        # meeting unlabelled. The budget now spans real meetings entirely:
-        # ~0.8 windows/s of speech gives ~1550 windows for 32 minutes, all
-        # embedded — no artificial internal coverage gaps, and no window
-        # longer than the fixed 2.5 s maximum.
-        windows = diarize._split_windows([(0.0, 32 * 60.0)])
-        self.assertGreater(len(windows), 1500)
-        self.assertLessEqual(len(windows), diarize._MAX_WINDOWS)
-        self.assertTrue(
-            all(e - s <= diarize._MAX_WINDOW_S + 1e-9 for s, e in windows))
-        self.assertEqual(windows[0][0], 0.0)
-        self.assertAlmostEqual(windows[-1][1], 32 * 60.0)
-        for (_s0, e0), (s1, _e1) in zip(windows, windows[1:]):
-            self.assertLessEqual(s1, e0 + 1e-9)  # contiguous: no gaps
+    def test_overlapping_view_keeps_secondary_active_channels(self):
+        # Frame 50 also has channel 1 above the threshold (but channel 0
+        # keeps the higher posterior): the overlapping view must contain a
+        # short "1" turn, the exclusive view must not.
+        model = _FakeModel([0] * 100, extra={50: 1})
+        overlapping, exclusive, _ = self._predict(model)
+        self.assertEqual({t["speaker"] for t in overlapping}, {"0", "1"})
+        self.assertEqual({t["speaker"] for t in exclusive}, {"0"})
+        one = [t for t in overlapping if t["speaker"] == "1"]
+        self.assertEqual(len(one), 1)
+        self.assertAlmostEqual(one[0]["start"], 1.0)
+        self.assertAlmostEqual(one[0]["end"], 1.02)
 
-    def test_max_windows_budget_thins_without_growing_windows(self):
-        # Regression: the old code kept at most _MAX_WINDOWS windows by
-        # INCREASING the window length with the recording duration. The
-        # fail-safe now only trips on truly huge recordings (four hours of
-        # continuous speech ≈ 11 500 windows > 6000); windows are thinned
-        # deterministically, never lengthened.
-        with self.assertLogs("recordings.diarize", level="WARNING") as logs:
-            windows = diarize._split_windows([(0.0, 4.0 * 3600.0)])
-        self.assertEqual(len(windows), diarize._MAX_WINDOWS)
-        self.assertTrue(
-            all(e - s <= diarize._MAX_WINDOW_S + 1e-9 for s, e in windows))
-        self.assertTrue(any("budget exceeded" in m for m in logs.output))
+    def test_max_speakers_ceiling_masks_low_support_channels(self):
+        model = _FakeModel([0] * 60 + [1] * 40)
+        overlapping, _exclusive, _ = self._predict(model, max_speakers=1)
+        self.assertEqual([t["speaker"] for t in overlapping], ["0"])
 
-    def test_short_recording_needs_no_thinning(self):
-        windows = diarize._split_windows([(0.0, 120.0)])
-        self.assertLessEqual(len(windows), diarize._MAX_WINDOWS)
+    def test_invalid_max_speakers_is_rejected(self):
+        audio = _audio(1.0)
+        for max_speakers in (0, 9):
+            with self.subTest(max_speakers=max_speakers):
+                with self.assertRaises(ValueError):
+                    speaker_backend.predict(audio, max_speakers=max_speakers)
 
+    def test_raw_segments_are_filtered_and_clamped(self):
+        junk = _JunkProcessor([
+            {"Start": float("nan"), "End": 1.0, "Speaker": "0"},
+            {"Start": -0.5, "End": 1.0, "Speaker": "0"},   # before audio
+            {"Start": 0.5, "End": 0.5, "Speaker": "0"},    # zero length
+            {"Start": 0.0, "End": 99.0, "Speaker": "0"},   # beyond the end
+            {"Start": 0.0, "End": 0.4, "Speaker": "3"},
+        ])
+        model = _FakeModel([0] * 50)
+        overlapping, _, _ = self._predict(model, processor=junk,
+                                          audio_seconds=1.0)
+        self.assertEqual(
+            sorted((t["speaker"], t["start"], round(t["end"], 6))
+                   for t in overlapping),
+            [("0", 0.0, 1.0), ("3", 0.0, 0.4)])
 
-class QualityUpgradesTest(unittest.TestCase):
-    def test_list_shape(self):
-        self.assertIsInstance(diarize.QUALITY_UPGRADES, list)
-        for name, description in diarize.QUALITY_UPGRADES:
-            self.assertIsInstance(name, str)
-            self.assertIsInstance(description, str)
-            self.assertTrue(description)
+    def test_progress_stages_and_hook_cleanup(self):
+        model = _FakeModel([0] * 50 + [1] * 50)
+        calls = []
+
+        def progress(message, fraction, **kwargs):
+            calls.append((message, fraction, kwargs))
+
+        self._predict(model, progress=progress)
+        self.assertEqual(calls[0][:2], ("loading neural diarization model", 0))
+        self.assertEqual(calls[-1][:2], ("extracting neural speaker turns", 1))
+        self.assertTrue(any(message == "neural speaker diarization"
+                            for message, _, _ in calls))
+        self.assertTrue(any("audio_seconds" in kwargs
+                            for _, _, kwargs in calls))
+        self.assertEqual(model.hooks, [])  # forward hook removed again
+
+    def test_without_progress_no_hook_is_registered(self):
+        model = _FakeModel([0] * 50)
+        self._predict(model)
+        self.assertEqual(model.hooks, [])
 
 
 if __name__ == "__main__":

@@ -181,7 +181,9 @@ class DiarizationSettings:
 
     ``min_speakers``/``max_speakers`` bound the speaker count the diarizer
     may infer; ``speaker_profiles`` enables numerical speaker-measurement
-    profiles and ``align_words`` word/speaker alignment.
+    profiles and ``align_words`` word/speaker alignment. The pretrained
+    neural model supports up to eight speakers. A minimum is an expectation,
+    never permission to manufacture unsupported voices.
     """
 
     min_speakers: int = 1
@@ -977,9 +979,9 @@ def _parse_diarization_section(
         where,
     )
     min_speakers = _get_int(section, "min_speakers", where, base.min_speakers,
-                            minimum=1, maximum=16)
+                            minimum=1, maximum=8)
     max_speakers = _get_int(section, "max_speakers", where, base.max_speakers,
-                            minimum=1, maximum=16)
+                            minimum=1, maximum=8)
     if min_speakers > max_speakers:
         raise ConfigError(
             f"{where}: min_speakers ({min_speakers}) must not exceed "

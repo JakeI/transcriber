@@ -45,12 +45,14 @@ Copy `config.example.yaml` to the user-config directory described under
 transcripts folder and summary model. Personal paths are not built into
 the launcher.
 
-First-run downloads (cached afterwards):
+First-run downloads (cached afterwards; all public Hugging Face weights —
+no account, no token, no gated models, no `trust_remote_code`):
 
-- the selected Whisper model into `~/.cache/huggingface` (local engine or
-  local word alignment of KIT text),
-- the resemblyzer speaker-embedding weights from a GitHub release
-  (diarization).
+- the selected Whisper model into `~/.cache/huggingface` (local engine, and
+  the stable-ts fallback for word alignment),
+- the NVIDIA Nemotron-3-Diarization weights (~400 MB; speaker diarization),
+- a Wav2Vec2 CTC alignment model for German or English (~360 MB; word
+  alignment of transcript text without usable word timestamps).
 
 ### KIT API key (needed for the default engine)
 
@@ -317,16 +319,20 @@ is recorded per note in the `speech_model` field (e.g. `local/small` or
 `kit/whisper-1`).
 
 The native KIT endpoint supplies plain text without usable word timestamps
-or language. `stable-ts-whisperless` aligns that existing text locally using
-the cached faster-whisper model; it does **not** replace KIT's words with a
-smaller model's transcription. If needed, the local model first detects the
-audio language. The local engine requests word timestamps directly.
+or language. Word times are estimated locally without replacing the text:
+German and English use Wav2Vec2 CTC forced alignment (`ctc-segmentation`);
+other languages, or a CTC alignment that fails, fall back to stable-ts using
+the cached faster-whisper model, detecting the audio language first if
+needed. Numbers are spelled out with `num2words` for matching only — the
+note's text keeps its original spelling. The local engine uses
+faster-whisper's own word timestamps when they preserve the full text.
 
 Alignment takes additional CPU time and remains an estimate, not ground truth.
-Missing or invalid word times are explicitly marked uncertain. If alignment
+Missing or invalid word times are explicitly marked uncertain and are
+excluded from speaker attribution and speaker measurements. If alignment
 fails, the full text is retained without fabricated timing or speaker labels.
-The previous proportional distribution over VAD regions is no longer used
-for speaker attribution. The `whisper-1` alias does not establish the exact
+A proportional distribution over VAD regions is never used as speaker
+evidence. The `whisper-1` alias does not establish the exact
 server-side model size; KIT controls that deployment.
 
 ## Audio preprocessing
@@ -386,13 +392,30 @@ Diarization identifies how many people spoke and labels their turns; it uses
 only freely downloadable components (no Hugging Face token, no gated
 models):
 
-1. silero VAD (bundled with faster-whisper) finds the speech regions,
-2. [resemblyzer](https://github.com/resemble-ai/resemblyzer) embeds short
-   speech windows throughout the recording (pretrained weights download once),
-3. average-linkage clustering with a 0.68 cosine-similarity threshold picks
-   the speakers,
-4. aligned words are associated with speaker turns, rather than giving an
-   entire multi-speaker VAD region the label of one embedding window.
+1. [NVIDIA Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization)
+   (`speaker_backend.py`, via `transformers`) processes the whole recording
+   end to end: speech segmentation, overlap detection, speaker counting and
+   recording-wide speaker identity, up to eight speakers. There are no
+   hand-built voice embeddings, clustering thresholds or per-window labels;
+   long recordings are chunked by the model itself without resetting speaker
+   identities,
+2. `diarize.py` maps aligned words and segments onto the model's **exclusive**
+   speaker turns: each span goes to the turn it overlaps most (on an exact
+   boundary tie, the speaker active at its midpoint). Only bounded (±0.2 s)
+   timestamp jitter may pull in a nearby turn, and only when a single local
+   speaker agrees,
+3. conservatively, at most three untimed words between neighbours of the
+   *same* speaker within a one-second gap (with no other voice acoustically
+   present) receive that speaker as a context assignment — explicitly not a
+   claimed word timestamp, and excluded from speaker measurements,
+4. speakers get stable recording-wide labels: `Speaker 1`, `Speaker 2`, …
+   in order of first appearance.
+
+Words whose timing is unreliable never acquire a speaker, and spans that
+cannot be attributed are labelled `Unknown speaker` rather than guessed.
+Diarization never fabricates a speaker: a detected count below the
+configured minimum produces a `Diarization warning:` line in the note (e.g.
+"Additional speakers were not fabricated."), not invented voices.
 
 Speaker changes start a new paragraph with a bold `**Speaker N:**` label, and
 each speaker paragraph is prefixed with its `[H:MM:SS-H:MM:SS]` time range so
@@ -403,27 +426,28 @@ diarization actually succeeded — it fails gracefully to unlabeled transcript
 otherwise). Skip it for a run with `--no-diarization` or
 `TRANSCRIBER_DIARIZATION=0`.
 
-Use `--speakers 4` when the participant count is known for one run. Global
-and per-source `diarization.min_speakers`/`max_speakers` provide optional bounds;
-do not permanently force four speakers merely because one meeting had four.
-Overlapping speech, very short interjections and faint distant voices can
-remain ambiguous. Unknown spans are not evidence of an additional person.
+Use `--speakers 4` when the participant count is known for one run (it sets
+both bounds to that number). Global and per-source
+`diarization.min_speakers`/`max_speakers` provide optional bounds:
+`min_speakers` is an expectation only — extra speakers are never fabricated —
+and the neural model supports at most eight speakers: config values above
+eight are rejected, and a `--speakers` value above eight leaves the recording
+unlabelled rather than guessed. Overlapping speech, very short interjections and faint distant
+voices can remain ambiguous. Unknown spans are not evidence of an additional
+person.
 
 The transcript's **Speaker measurements** table contains numeric pitch
 statistics, voiced fraction, sampled duration and speaking rate where enough
 reliable speech exists. It contains no inferred gender/age, manually supplied
-labels, or persistent speaker identity. Set `diarization.speaker_profiles:
+labels, or persistent speaker identity. Words with unreliable timing and
+context-only assignments are excluded. Set `diarization.speaker_profiles:
 false` to skip measurements. Processing/timing metadata stays flat so the
 original-recording verification and cleanup checks remain compatible.
 
-(Importing resemblyzer pulls in `webrtcvad`, which emits a harmless
-`pkg_resources is deprecated` warning from setuptools; the transcriber
-silences exactly that one warning around the import.)
-
 ### Quality upgrades
 
-If you want better diarization than the token-free default, these are the
-known options (also listed in `diarize.QUALITY_UPGRADES`):
+The token-free default is already an end-to-end neural model; the known
+alternatives, should you want a different trade-off:
 
 - **pyannote/speaker-diarization-3.1** — state-of-the-art end-to-end
   pipeline; needs a free Hugging Face account, an access token, and
@@ -480,6 +504,11 @@ recorded: 2026-10-26 20:48
 start_time: 20:47
 end_time: 20:48
 participants: 2
+word_timing: "ctc_forced_alignment"
+diarization_model: "nvidia/Nemotron-3-Diarization"
+diarization_revision: "52a432672732425e4c19765b9fec9b5810e6f4ba"
+speaker_attributed_word_fraction: 0.9817
+speaker_contextual_words: 4
 duration: "00:00:55"
 transcribed: 2026-10-26 20:51
 transcriber_version: v0.3
@@ -501,11 +530,21 @@ Recorded on [[2026-10-26]] from 20:47 to 20:48 (00:00:55).
 - `recorded` keeps `YYYY-MM-DD HH:MM` (Obsidian renders it as a date); the
   separate `start_time`/`end_time` fields give just the `HH:MM` clock times.
 - `participants` is written only when diarization identified speakers.
+- `word_timing` records the alignment method used: `engine_words` (the
+  engine's own word timestamps), `ctc_forced_alignment` (Wav2Vec2 CTC,
+  German/English), `forced_alignment` (stable-ts fallback) or
+  `unavailable`/`disabled` (text retained untimed).
+- `diarization_model`/`diarization_revision` name the exact neural
+  diarization checkpoint; `speaker_attributed_word_fraction` and
+  `speaker_contextual_words` report how much of the text was acoustically
+  attributed and how many words were only context-filled.
 - `transcriber_version` records the transcriber version that produced the
   note: the git tag of the current commit when one exists (preferred form
   `v0.3`), otherwise the short commit hash.
 - `speech_model` names the engine and model actually used.
-- Pauses longer than 2 seconds and speaker changes start a new paragraph.
+- Pauses longer than 2 seconds and speaker changes start a new paragraph;
+  a paragraph of 100 or more words also breaks at the next sentence end,
+  so long meetings do not become a wall of text.
 - Tag: `transcripts/full`.
 
 ## Summary notes (AI-generated)
@@ -835,8 +874,8 @@ open across updates and page reloads in the same browser tab; closing them is
 also remembered.
 
 - overall, per-step and current-file progress bars;
-- current phase (model loading, recognition, speech detection, speaker
-  embeddings/clustering, summary-agent wait, note writing), elapsed time,
+- current phase (model loading, recognition, word alignment, neural speaker
+  diarization, summary-agent wait, note writing), elapsed time,
   estimated remaining time, engine/model, audio position, segment/window
   counts, speaker count, and summary-agent session/step/token information;
 - the summary model is always visible in the Summarize panel, not hidden in
@@ -860,8 +899,9 @@ start"), not an animation. The animated indeterminate bar is reserved for
 work actually in flight whose server provides no percentage.
 
 Queue progress is weighted by recording duration / transcript size rather
-than just file count. Local Whisper reports decoded audio position;
-diarization reports embedding-window progress. KIT and model servers expose
+than just file count. Local Whisper reports decoded audio position; the
+neural diarizer reports its audio position while chunking through the
+recording. KIT and model servers expose
 no percentage, so their current-file bars remain indeterminate until timing
 history is available. Successful files teach per-engine/model timing estimates
 for later files/runs. ETAs are explicitly approximate; unknown estimates are
@@ -956,7 +996,9 @@ Practical options for this workflow, roughly from least to most intrusive:
 | `audio_check.py` | streaming empty/digital-silence preflight            |
 | `audio_preprocess.py` | adaptive section/channel analysis and scratch audio |
 | `audio_benchmark.py` | paired raw/prepared ASR and reference WER/CER |
-| `word_alignment.py` | preserves KIT text while estimating word times |
+| `word_alignment.py` | preserves engine text while estimating word times |
+| `ctc_alignment.py` | Wav2Vec2 CTC forced alignment (German/English) |
+| `speaker_backend.py` | Nemotron-3 neural diarization via `transformers` |
 | `speaker_profiles.py` | numeric per-speaker acoustic measurements |
 | `summary_validation.py` | shared summary syntax checks and stdin CLI    |
 | `summary_checker.py`, `summary_plugin/` | read-only OpenCode checker tool |
@@ -966,7 +1008,7 @@ Practical options for this workflow, roughly from least to most intrusive:
 | `engine_kit.py`  | KIT KI-Toolbox transcription API client (stdlib only) |
 | `summary_agent.py` | exclusive default summary-agent setup |
 | `telemetry.py` | Linux process-tree and host CPU/RAM sampling |
-| `diarize.py`     | speaker diarization (VAD + embeddings + clustering)  |
+| `diarize.py`     | speaker turns: neural model results → exclusive turns, word/segment reconciliation |
 | `summarizer.py`  | transcript notes → AI summaries via a restricted vault agent |
 | `cleanup.py`     | recycles verified old recordings to the Windows Recycle Bin |
 | `windows_trash.py` / `recycle_windows.ps1` | Windows-only recycling bridge (PowerShell + `IFileOperation`) |

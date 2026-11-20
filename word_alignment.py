@@ -1,10 +1,9 @@
 """Time an existing transcript without replacing its words with local ASR.
 
-KIT's native endpoint supplies text, not word times.  Proportionally placing
-that text across VAD regions is not alignment and must not be used to claim
-which person said it.  stable-ts reuses faster-whisper's cross-attention
-alignment, while this adapter preserves the reference text and rejects
-invalid or missing time estimates.
+KIT's native endpoint supplies text, not word times. German and English use
+Wav2Vec2 + ctc-segmentation; stable-ts is a compatibility fallback for other
+languages or unavailable CTC models. Neither aligner replaces the reference
+text. Proportional placement over VAD regions is never speaker evidence.
 """
 
 from __future__ import annotations
@@ -84,19 +83,32 @@ def _reference_words(text: str, aligned_words: list[dict],
         entry = {"text": match.group(), "start": previous_end,
                  "end": previous_end, "timing_unreliable": True}
         try:
-            start = float(overlapping[0]["start"])
-            end = float(overlapping[-1]["end"])
+            # Punctuation has no acoustic duration. A separately tokenized
+            # zero-duration comma must not invalidate an otherwise timed word.
+            spoken = [w for w in overlapping
+                      if any(c.isalnum() for c in str(w.get("word", w.get("text", ""))))]
+            timed = [w for w in overlapping if w in spoken or
+                     (math.isfinite(float(w.get("start", 0)))
+                      and math.isfinite(float(w.get("end", 0)))
+                      and float(w.get("start", 0)) < float(w.get("end", 0)))]
+            timed = timed or overlapping
+            start = float(timed[0]["start"])
+            end = float(timed[-1]["end"])
             valid = (math.isfinite(start) and math.isfinite(end)
                      and 0 <= start < end and start >= previous_end - .02
                      and end - start <= 3.0
                      and (duration is None or end <= duration + .02))
-            for word in overlapping:
+            for word in timed:
                 ws, we = float(word["start"]), float(word["end"])
                 valid &= math.isfinite(ws) and math.isfinite(we) and ws < we
+                valid &= not word.get("timing_unreliable", False)
             if valid:
                 entry.update(start=max(start, previous_end), end=end,
                              timing_unreliable=False)
                 previous_end = end
+            scores = [w["alignment_score"] for w in timed if "alignment_score" in w]
+            if scores:
+                entry["alignment_score"] = min(scores)
         except (IndexError, KeyError, TypeError, ValueError):
             pass
         result.append(entry)
@@ -144,8 +156,9 @@ def _detect_language(model, audio_path: Path) -> str:
 
 
 def align_transcript(path: Path, segments: list[dict], language: str | None,
-                     *, model_name: str = "small",
-                     duration: float | None = None, progress=None) -> AlignmentResult:
+                      *, model_name: str = "small",
+                      duration: float | None = None, progress=None,
+                      backend: str = "ctc") -> AlignmentResult:
     """Return word segments or an explicitly UNTIMED, complete fallback."""
     existing = engine_words(segments, duration)
     if existing is not None:
@@ -156,15 +169,36 @@ def align_transcript(path: Path, segments: list[dict], language: str | None,
     try:
         if not path.is_file():
             raise ValueError("Audio unavailable for word alignment")
-        if progress:
-            progress("loading word alignment model", 0)
-        model = _load_model(model_name)
         code = (language or "").strip().lower()
         if code in {"", "auto", "unknown"}:
-            code = _detect_language(model, path)
+            code = _detect_language(_load_model(model_name), path)
         elif len(code) > 3:
             from stable_whisper.whisper_compatibility import TO_LANGUAGE_CODE
             code = TO_LANGUAGE_CODE.get(code, code)
+        if backend == "ctc":
+            try:
+                from ctc_alignment import MODELS, align
+            except Exception:
+                # A broken CTC stack (e.g. a binary extension that no longer
+                # matches the installed NumPy) must fall back, not give up.
+                LOG.warning("CTC alignment module unavailable; trying stable-ts",
+                            exc_info=False)
+            else:
+                if code in MODELS:
+                    try:
+                        words = align(path, text, code, progress)
+                        timed = _reference_words(text, words, duration)
+                        warnings = (["Some words have uncertain CTC timing"]
+                                    if any(w["timing_unreliable"] for w in timed) else [])
+                        return AlignmentResult(timed, code, "ctc_forced_alignment",
+                                               warnings)
+                    except Exception:
+                        LOG.warning("CTC alignment unavailable; trying stable-ts",
+                                    exc_info=False)
+                        LOG.debug("CTC alignment failure", exc_info=True)
+        if progress:
+            progress("loading word alignment model", 0)
+        model = _load_model(model_name)
         if progress:
             progress("aligning transcript words", .05)
         result = model.align(

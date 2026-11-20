@@ -101,7 +101,9 @@ def _reliable_speech(segments: list) -> dict[int, list[tuple[float, float, str]]
         if not isinstance(segment, dict):
             continue
         speaker = _speaker_number(segment.get("speaker"))
-        if speaker is None or segment.get("timing_unreliable"):
+        if (speaker is None or segment.get("timing_unreliable")
+                or segment.get("speaker_assignment") == "context"
+                or len(segment.get("overlap_speakers", [])) > 1):
             continue
         try:
             start = float(segment.get("start", 0.0))

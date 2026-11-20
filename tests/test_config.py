@@ -713,6 +713,7 @@ class TestConfiguredEnvironment(unittest.TestCase):
         self.saved = dict(os.environ)
         self.addCleanup(os.environ.update, self.saved)
         self.addCleanup(self._remove_added)
+        self._remove_added()
 
     def _cleanup_root(self) -> None:
         import shutil
@@ -720,9 +721,9 @@ class TestConfiguredEnvironment(unittest.TestCase):
         shutil.rmtree(self.root, ignore_errors=True)
 
     def _remove_added(self) -> None:
-        for key in ("TRANSCRIBER_MODEL", "TRANSCRIBER_LANGUAGE", "TRANSCRIBER_TZ",
-                    "KIT_TRANSCRIBE_TIMEOUT", "TRANSCRIBER_CONFIG"):
-            os.environ.pop(key, None)
+        for key in list(os.environ):
+            if key.startswith(("TRANSCRIBER_", "KIT_")):
+                os.environ.pop(key, None)
 
     def test_applies_and_restores_settings(self) -> None:
         self.assertNotIn("TRANSCRIBER_MODEL", os.environ)

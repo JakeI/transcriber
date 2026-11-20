@@ -8,10 +8,16 @@ dependencies = [
     # faster-whisper is not compatible with PyAV >= 15; 14.2.0 is the last
     # version that ships a prebuilt wheel
     "av==14.2.0",
-    "resemblyzer>=0.1.4",
-    "setuptools<81",
     "pyyaml>=6.0",
     "stable-ts-whisperless[fw]==2.19.1",
     "scipy>=1.11",
     "librosa>=0.10",
+    # Native, end-to-end Nemotron diarization (no custom speaker clustering).
+    "transformers==5.23.0",
+    "torch>=2.6",
+    # Established CTC alignment; retains the transcription engine's words.
+    # sdist only: each version builds locally, so a bump rebuilds against
+    # the current NumPy (stale cached builds are not ABI-compatible).
+    "ctc-segmentation==1.7.5",
+    "num2words>=0.5.14",
 ]

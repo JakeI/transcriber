@@ -205,10 +205,10 @@ class TestGlobalDiarization(AudioSettingsTestBase):
     def test_speaker_bounds(self) -> None:
         self.assertEqual(self.config("diarization:\n  min_speakers: 1\n")
                          .diarization.min_speakers, 1)
-        self.assertEqual(self.config("diarization:\n  max_speakers: 16\n")
-                         .diarization.max_speakers, 16)
+        self.assertEqual(self.config("diarization:\n  max_speakers: 8\n")
+                         .diarization.max_speakers, 8)
         for text in ("diarization:\n  min_speakers: 0\n",
-                     "diarization:\n  max_speakers: 17\n",
+                     "diarization:\n  max_speakers: 9\n",
                      "diarization:\n  min_speakers: 2.5\n",
                      "diarization:\n  max_speakers: true\n"):
             with self.subTest(text=text):

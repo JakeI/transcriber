@@ -89,7 +89,9 @@ class KeyResolutionTest(unittest.TestCase):
             os.environ.get("TMPDIR", "/tmp"), "opencode", "nonexistent-kit-api-key"
         )
         self._orig_env = dict(os.environ)
-        os.environ.pop("KIT_VOICE_API_KEY", None)
+        for key in list(os.environ):
+            if key.startswith("KIT_") or key == "TRANSCRIBER_CONFIG":
+                os.environ.pop(key, None)
 
     def tearDown(self):
         engine_kit.KEY_FILE = self._orig_key_file

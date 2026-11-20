@@ -49,8 +49,10 @@
 #   max_noise_reduction_db: 6.0        # noise-reduction cap, 0..12
 #
 # diarization:
-#   min_speakers: 1                    # 1..16
-#   max_speakers: 8                    # 1..16, >= min_speakers
+#   min_speakers: 1                    # 1..8; an expectation only — extra
+#                                      # speakers are never fabricated
+#   max_speakers: 8                    # >= min_speakers; the neural model
+#                                      # supports up to 8 speakers
 #   speaker_profiles: true             # numerical speaker measurements only
 #   align_words: true
 

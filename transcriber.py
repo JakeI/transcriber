@@ -470,7 +470,7 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
     last_speaker: str | None = None
     has_speakers = any(seg.get("speaker") for seg in segments)
     paragraph: dict = {"start": None, "end": None, "speaker": None,
-                       "timing_unreliable": False}
+                       "timing_unreliable": False, "words": 0}
 
     def flush() -> None:
         if not buffer:
@@ -492,20 +492,26 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
         buffer.clear()
         paragraph["start"] = paragraph["end"] = paragraph["speaker"] = None
         paragraph["timing_unreliable"] = False
+        paragraph["words"] = 0
 
     for count, seg in enumerate(segments, 1):
         speaker = seg.get("speaker") or ("Unknown speaker" if has_speakers else None)
+        sentence_ended = bool(buffer and re.search(r'[.!?][»"’”)]?$', buffer[-1]))
+        long_paragraph = (paragraph["words"] >= 100 and sentence_ended)
         if buffer and (seg["start"] - last_end > PARAGRAPH_GAP
-                       or (speaker and speaker != last_speaker)):
+                       or (speaker and speaker != last_speaker) or long_paragraph):
             flush()
-        if paragraph["start"] is None:
-            paragraph["start"] = seg["start"]
-        paragraph["end"] = seg["end"]
-        paragraph["timing_unreliable"] |= bool(seg.get("timing_unreliable"))
+        if not seg.get("timing_unreliable"):
+            if paragraph["start"] is None:
+                paragraph["start"] = seg["start"]
+            paragraph["end"] = seg["end"]
+        elif seg.get("speaker_assignment") != "context":
+            paragraph["timing_unreliable"] = True
         if speaker:
             paragraph["speaker"] = speaker
-        label = f"**{speaker}:** " if speaker and speaker != last_speaker else ""
+        label = f"**{speaker}:** " if speaker and not buffer else ""
         buffer.append(f"{label}{seg['text']}")
+        paragraph["words"] += len(seg["text"].split())
         last_end = seg["end"]
         last_speaker = speaker
         LOG.debug("Segment %s: %.1fs-%.1fs (speaker=%s)",
@@ -515,9 +521,10 @@ def segments_to_markdown(segments: list[dict], timestamps: bool) -> str:
 
 
 def apply_diarization(path: str, segments: list[dict],
-                       enabled: bool, progress=None, *,
-                       min_speakers: int = 1,
-                       max_speakers: int = 8) -> tuple[list[dict], int | None]:
+                        enabled: bool, progress=None, *,
+                        min_speakers: int = 1,
+                        max_speakers: int = 8,
+                        details: dict | None = None) -> tuple[list[dict], int | None]:
     """Attach speaker labels to segments using the local diarization module.
 
     Returns the segments and the number of identified speakers (None when
@@ -536,6 +543,8 @@ def apply_diarization(path: str, segments: list[dict],
         return segments, None
     started = time.monotonic()
     options = {"min_speakers": min_speakers, "max_speakers": max_speakers}
+    if details is not None:
+        options["details"] = details
     if progress:
         options["progress"] = progress
     labeled = diarize.assign_speakers(path, segments, **options)
@@ -752,7 +761,8 @@ def _transcribe_audio(path: Path, original_path: Path, model_name: str,
         str(original_path), segments, diarization,
         progress=diarization_progress if progress and diarization else None,
         min_speakers=getattr(diarization_settings, "min_speakers", 1),
-        max_speakers=getattr(diarization_settings, "max_speakers", 8))
+        max_speakers=getattr(diarization_settings, "max_speakers", 8),
+        details=details.setdefault("diarization", {}))
     if participants and getattr(diarization_settings, "speaker_profiles", True):
         try:
             from speaker_profiles import measure_speakers
@@ -809,6 +819,14 @@ def build_note(title: str, body: str, src: Path, recorder: str,
     timing = processing_info.get("timing", {})
     if timing.get("method"):
         lines.append(f'word_timing: {json.dumps(timing["method"])}')
+    diarization = processing_info.get("diarization", {})
+    if diarization.get("model"):
+        lines.append(f'diarization_model: {json.dumps(diarization["model"])}')
+        lines.append(f'diarization_revision: {json.dumps(diarization["revision"])}')
+    if "attributed_word_fraction" in diarization:
+        lines.append(f'speaker_attributed_word_fraction: '
+                     f'{diarization["attributed_word_fraction"]:.4f}')
+        lines.append(f'speaker_contextual_words: {diarization["contextual_words"]}')
     preparation = processing_info.get("preprocessing", {})
     if preparation:
         state = ("off" if preparation.get("mode") == "off" else
@@ -839,6 +857,9 @@ def build_note(title: str, body: str, src: Path, recorder: str,
     lines.append("")
     if timing.get("warnings"):
         lines.append("> Timing warning: " + " ".join(timing["warnings"]))
+        lines.append("")
+    if diarization.get("warnings"):
+        lines.append("> Diarization warning: " + " ".join(diarization["warnings"]))
         lines.append("")
     if speaker_profiles:
         lines.extend([
